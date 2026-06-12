@@ -1,0 +1,7 @@
+# One idea per line. Lines starting with # are ignored.
+# The top idea is processed first and moved to ideas_done.txt when run.
+
+Pick out 5 products from Dell's website and build a page that summarizes those 5 with a video showcasing it.
+Build a single-file HTML pomodoro timer with desktop notifications
+Create a bash script that summarizes git repo activity for the last week
+Build a tiny Flask API that returns random programming quotes

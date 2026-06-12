@@ -1,0 +1,12 @@
+# Generated idea-run artifacts and logs
+runs/
+watch.log
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+
+# Local secrets, if ever added
+.env
+!.env.example
