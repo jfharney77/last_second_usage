@@ -254,12 +254,29 @@ def parse_suggestions() -> list[str]:
     return ideas
 
 
+def completed_ideas() -> set[str]:
+    """Idea texts already finished (ok or gave up) per ideas_done.txt — never re-suggest these.
+
+    Note: 'limit-requeued' is intentionally excluded; those never actually ran.
+    """
+    if not DONE_FILE.exists():
+        return set()
+    done = set()
+    for ln in DONE_FILE.read_text().splitlines():
+        if "[ok]" in ln or "[timeout-gaveup]" in ln:
+            m = re.search(r"\]\s+(.+?)\s+->\s+\S+$", ln)
+            if m:
+                done.add(m.group(1).strip())
+    return done
+
+
 def refill_from_suggestions() -> str | None:
-    """Append one randomly chosen suggestion to the (empty) idea queue. Returns it, or None."""
-    suggestions = parse_suggestions()
-    if not suggestions:
+    """Append one random *unused* suggestion to the (empty) idea queue. Returns it, or None."""
+    exclude = completed_ideas() | set(pending_ideas())
+    pool = [s for s in parse_suggestions() if s not in exclude]
+    if not pool:
         return None
-    idea = random.choice(suggestions)
+    idea = random.choice(pool)
     requeue_idea_bottom(idea)
     return idea
 
