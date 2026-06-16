@@ -14,7 +14,7 @@ Commands:
     run-one  Process the next idea immediately, ignoring conditions (testing).
 
 Trigger conditions (env-overridable):
-    THRESHOLD_MINUTES  default 10   - minutes left in the block to activate
+    THRESHOLD_MINUTES  default 45   - minutes left in the block to activate
     MAX_USAGE_PERCENT  default 95   - skip if usage is already past this
     TOKEN_LIMIT        default auto - block token allotment; "auto" uses the
                                       largest completed historical block
@@ -22,16 +22,30 @@ Trigger conditions (env-overridable):
                                       by the time remaining in the block)
     CHECK_INTERVAL     default 60   - watch-mode polling interval (seconds)
     CLAUDE_FLAGS       default "--permission-mode acceptEdits"
+
+Keep-awake guard (WSL -> Windows host; no-op off WSL):
+    KEEP_AWAKE              default 1   - 0 disables the guard entirely
+    KEEP_AWAKE_LEAD_MINUTES default 30  - start holding the host awake this many
+                                          minutes BEFORE the trigger. Set this >=
+                                          your Windows sleep timeout, or the box
+                                          can doze in the gap before the guard
+                                          engages and no cron tick will run.
+    KEEP_AWAKE_RENEW_SECONDS default 360 - duration of each keep-awake assertion;
+                                          re-asserted every check so it self-heals
+                                          (keep > the cron interval, default 300s).
 """
 
+import base64
 import datetime as dt
 import glob
 import json
 import os
+import random
 import re
 import shutil
 import subprocess
 import sys
+import textwrap
 import time
 from pathlib import Path
 
@@ -39,11 +53,16 @@ BASE_DIR = Path(__file__).resolve().parent
 IDEAS_FILE = BASE_DIR / "ideas.txt"
 DONE_FILE = BASE_DIR / "ideas_done.txt"
 RUNS_DIR = BASE_DIR / "runs"
+BACKOFF_FILE = BASE_DIR / ".limit_backoff"  # persists "wait until window reset" across checks
+RETRIES_FILE = BASE_DIR / ".idea_retries.json"  # per-idea timeout retry counts
+SUGGESTIONS_FILE = Path(os.getenv("SUGGESTIONS_FILE", str(BASE_DIR.parent / "IDEAS_SUGGESTIONS.md")))
 
-THRESHOLD_MINUTES = float(os.getenv("THRESHOLD_MINUTES", "10"))
+THRESHOLD_MINUTES = float(os.getenv("THRESHOLD_MINUTES", "45"))
 MAX_USAGE_PERCENT = float(os.getenv("MAX_USAGE_PERCENT", "95"))
 TOKEN_LIMIT = os.getenv("TOKEN_LIMIT", "auto")
 IDEA_TIMEOUT = int(os.getenv("IDEA_TIMEOUT", "540"))
+MAX_IDEA_RETRIES = int(os.getenv("MAX_IDEA_RETRIES", "2"))  # timeout requeues before giving up
+REFILL_MINUTES = float(os.getenv("REFILL_MINUTES", "60"))  # auto-pull a suggestion when idle queue & <= this many min left
 CHECK_INTERVAL = int(os.getenv("CHECK_INTERVAL", "60"))
 CLAUDE_FLAGS = os.getenv("CLAUDE_FLAGS", "--permission-mode acceptEdits").split()
 
@@ -63,6 +82,30 @@ what remains.
 
 def log(msg: str) -> None:
     print(f"[{dt.datetime.now():%H:%M:%S}] {msg}", flush=True)
+
+
+# ---------- colorized output (auto-disabled when piped or NO_COLOR set) ----------
+
+_COLOR = (os.getenv("NO_COLOR") is None) and sys.stdout.isatty()
+
+
+def _c(text: str, *codes: str) -> str:
+    """Wrap text in ANSI codes; no-op when color is disabled."""
+    if not _COLOR or not codes:
+        return text
+    return "".join(f"\033[{code}m" for code in codes) + text + "\033[0m"
+
+
+def _pct_color(percent: float) -> str:
+    code = "32" if percent < 60 else ("33" if percent <= 85 else "31")  # green/amber/red
+    return _c(f"{percent:5.1f}%", code)
+
+
+def _bar(value: float, limit: float, width: int = 12) -> str:
+    """Tiny ASCII gauge of value against limit (clamped)."""
+    frac = 0.0 if limit <= 0 else max(0.0, min(1.0, value / limit))
+    filled = int(round(frac * width))
+    return "[" + "#" * filled + "-" * (width - filled) + "]"
 
 
 # ---------- usage window ----------
@@ -106,8 +149,30 @@ def get_window():
         past = [b["totalTokens"] for b in blocks
                 if not b.get("isActive") and not b.get("isGap")]
         limit = max(past) if past else 0
-    percent = (active["totalTokens"] / limit * 100) if limit else 0.0
+    # percent is None when the allotment can't be sized (no completed block and
+    # TOKEN_LIMIT=auto) — callers must treat that as "unknown", not "0% used".
+    percent = (active["totalTokens"] / limit * 100) if limit else None
     return minutes_left, percent, active
+
+
+# ---------- limit backoff ----------
+
+def get_backoff() -> "dt.datetime | None":
+    """Time (UTC) to wait until before trying again, or None if no backoff."""
+    if not BACKOFF_FILE.exists():
+        return None
+    try:
+        return dt.datetime.fromisoformat(BACKOFF_FILE.read_text().strip())
+    except ValueError:
+        return None
+
+
+def set_backoff(until: dt.datetime) -> None:
+    BACKOFF_FILE.write_text(until.isoformat())
+
+
+def clear_backoff() -> None:
+    BACKOFF_FILE.unlink(missing_ok=True)
 
 
 # ---------- idea queue ----------
@@ -133,6 +198,72 @@ def pop_idea() -> str | None:
     return None
 
 
+def requeue_idea(idea: str) -> None:
+    """Put an idea back at the top of the queue (it never really ran)."""
+    existing = IDEAS_FILE.read_text() if IDEAS_FILE.exists() else ""
+    IDEAS_FILE.write_text(idea + "\n" + existing)
+
+
+def requeue_idea_bottom(idea: str) -> None:
+    """Put an idea back at the bottom so it doesn't block the rest of the queue."""
+    existing = IDEAS_FILE.read_text() if IDEAS_FILE.exists() else ""
+    if existing and not existing.endswith("\n"):
+        existing += "\n"
+    IDEAS_FILE.write_text(existing + idea + "\n")
+
+
+def _load_retries() -> dict:
+    if not RETRIES_FILE.exists():
+        return {}
+    try:
+        return json.loads(RETRIES_FILE.read_text())
+    except (ValueError, OSError):
+        return {}
+
+
+def bump_retry(idea: str) -> int:
+    """Increment and return the timeout-retry count for an idea."""
+    counts = _load_retries()
+    counts[idea] = counts.get(idea, 0) + 1
+    RETRIES_FILE.write_text(json.dumps(counts))
+    return counts[idea]
+
+
+def clear_retry(idea: str) -> None:
+    counts = _load_retries()
+    if counts.pop(idea, None) is not None:
+        RETRIES_FILE.write_text(json.dumps(counts))
+
+
+# ---------- suggestion auto-refill ----------
+
+def parse_suggestions() -> list[str]:
+    """Parse IDEAS_SUGGESTIONS.md into one-line ideas, each prefixed by its project."""
+    if not SUGGESTIONS_FILE.exists():
+        return []
+    ideas, project = [], None
+    for ln in SUGGESTIONS_FILE.read_text().splitlines():
+        m = re.match(r"^## (.+)$", ln)
+        if m and "Table of Contents" not in ln:
+            project = m.group(1).strip()
+            continue
+        mi = re.match(r"^\d+\.\s+(\*\*.+)$", ln.strip())
+        if mi and project:
+            clean = mi.group(1).replace("**", "").strip()
+            ideas.append(f"For the {project} project: {clean}")
+    return ideas
+
+
+def refill_from_suggestions() -> str | None:
+    """Append one randomly chosen suggestion to the (empty) idea queue. Returns it, or None."""
+    suggestions = parse_suggestions()
+    if not suggestions:
+        return None
+    idea = random.choice(suggestions)
+    requeue_idea_bottom(idea)
+    return idea
+
+
 def mark_done(idea: str, status: str, run_dir: Path) -> None:
     with DONE_FILE.open("a") as f:
         f.write(f"{dt.datetime.now():%Y-%m-%d %H:%M} [{status}] {idea} -> {run_dir.name}\n")
@@ -144,7 +275,10 @@ def slugify(text: str) -> str:
     return re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")[:40] or "idea"
 
 
-def run_idea(idea: str, time_budget_s: int) -> bool:
+LIMIT_PATTERN = re.compile(r"hit your session limit|usage limit reached", re.I)
+
+
+def run_idea(idea: str, time_budget_s: int) -> str:
     run_dir = RUNS_DIR / f"{dt.datetime.now():%Y%m%d-%H%M%S}-{slugify(idea)}"
     run_dir.mkdir(parents=True)
     log(f"Running idea in {run_dir.name} (budget {time_budget_s}s): {idea}")
@@ -158,15 +292,30 @@ def run_idea(idea: str, time_budget_s: int) -> bool:
         (run_dir / "claude_output.md").write_text(result.stdout)
         if result.returncode != 0:
             (run_dir / "claude_error.log").write_text(result.stderr)
-        status = "ok" if result.returncode == 0 else f"exit-{result.returncode}"
+        if result.returncode != 0 and LIMIT_PATTERN.search(result.stdout + result.stderr):
+            status = "limit-requeued"
+        else:
+            status = "ok" if result.returncode == 0 else f"exit-{result.returncode}"
     except subprocess.TimeoutExpired as e:
         (run_dir / "claude_output.md").write_text(
             (e.stdout or b"").decode() if isinstance(e.stdout, bytes) else (e.stdout or ""))
         status = "timeout"
 
+    if status == "limit-requeued":
+        requeue_idea(idea)  # not the idea's fault; retry as soon as the window allows
+    elif status == "timeout":
+        attempt = bump_retry(idea)
+        if attempt <= MAX_IDEA_RETRIES:
+            requeue_idea_bottom(idea)
+            status = f"timeout-requeued ({attempt}/{MAX_IDEA_RETRIES})"
+        else:
+            clear_retry(idea)
+            status = "timeout-gaveup"
+    elif status == "ok":
+        clear_retry(idea)
     mark_done(idea, status, run_dir)
     log(f"Idea finished with status: {status}")
-    return status == "ok"
+    return status
 
 
 # ---------- commands ----------
@@ -177,12 +326,19 @@ def cmd_status() -> None:
     if active is None:
         print("No active usage window (no recent Claude Code activity).")
     else:
-        print(f"Window resets in : {minutes_left:6.1f} min")
+        print(f"Window resets in : {minutes_left:6.1f} min  "
+              f"{_bar(minutes_left, THRESHOLD_MINUTES)}")
         print(f"Tokens used      : {active['totalTokens']:,}")
-        print(f"Usage estimate   : {percent:5.1f}% of allotment "
-              f"({'auto' if TOKEN_LIMIT == 'auto' else TOKEN_LIMIT} limit)")
-        triggered = minutes_left <= THRESHOLD_MINUTES and percent < MAX_USAGE_PERCENT
-        print(f"Trigger          : {'ACTIVE' if triggered else 'idle'} "
+        if percent is None:
+            print("Usage estimate   : unknown (no completed block to size the "
+                  "allotment; set TOKEN_LIMIT to enable the usage cap)")
+            triggered = minutes_left <= THRESHOLD_MINUTES
+        else:
+            print(f"Usage estimate   : {_pct_color(percent)} of allotment "
+                  f"({'auto' if TOKEN_LIMIT == 'auto' else TOKEN_LIMIT} limit)")
+            triggered = minutes_left <= THRESHOLD_MINUTES and percent < MAX_USAGE_PERCENT
+        state = _c("ACTIVE", "32", "1") if triggered else _c("idle", "2")
+        print(f"Trigger          : {state} "
               f"(fires at <= {THRESHOLD_MINUTES:g} min left and < {MAX_USAGE_PERCENT:g}% used)")
     print(f"Pending ideas    : {len(ideas)}")
     for idea in ideas[:5]:
@@ -194,15 +350,41 @@ def cmd_check() -> bool:
     minutes_left, percent, active = get_window()
     if active is None:
         log("No active window; nothing to do.")
+        clear_backoff()  # old block ended; any prior limit no longer applies
         return False
-    log(f"{minutes_left:.1f} min left, {percent:.1f}% used, "
+    pct_str = "usage unknown" if percent is None else f"{percent:.1f}% used"
+    log(f"{minutes_left:.1f} min left, {pct_str}, "
         f"{len(pending_ideas())} idea(s) pending")
+    if percent is None:
+        log("Cannot size the allotment (no completed block); usage cap disabled. "
+            "Set TOKEN_LIMIT to enforce MAX_USAGE_PERCENT.")
+
+    backoff = get_backoff()
+    now = dt.datetime.now(dt.timezone.utc)
+    if backoff is not None and now < backoff:
+        log(f"Usage limit hit earlier; backing off until window resets "
+            f"(~{(backoff - now).total_seconds() / 60:.0f} min).")
+        return False
+    if backoff is not None:
+        clear_backoff()  # window has reset; resume normally
+
+    # Auto-refill: if the queue is idle but the refresh is near (and quota remains),
+    # pull a random suggestion so the about-to-expire allotment isn't wasted.
+    if (not pending_ideas()
+            and minutes_left <= REFILL_MINUTES
+            and (percent is None or percent < MAX_USAGE_PERCENT)):
+        idea = refill_from_suggestions()
+        if idea:
+            log(f"Queue empty with {minutes_left:.0f} min left (<= {REFILL_MINUTES:g}); "
+                f"auto-refilled from suggestions: {idea[:80]}...")
+        else:
+            log("Queue empty and refresh near, but no suggestions available to refill.")
 
     did_work = False
     while True:
         if minutes_left > THRESHOLD_MINUTES:
             break
-        if percent >= MAX_USAGE_PERCENT:
+        if percent is not None and percent >= MAX_USAGE_PERCENT:
             log(f"Usage {percent:.1f}% >= {MAX_USAGE_PERCENT:g}% - not spending more.")
             break
         idea = pop_idea()
@@ -210,8 +392,14 @@ def cmd_check() -> bool:
             log("Idea queue is empty.")
             break
         budget = min(IDEA_TIMEOUT, max(60, int(minutes_left * 60)))
-        run_idea(idea, budget)
+        status = run_idea(idea, budget)
         did_work = True
+        if status == "limit-requeued":
+            reset_at = dt.datetime.fromisoformat(active["endTime"].replace("Z", "+00:00"))
+            set_backoff(reset_at)
+            log(f"Session limit hit; idea re-queued. Backing off until the window "
+                f"resets at {reset_at.astimezone():%H:%M} (no retries until then).")
+            break
         minutes_left, percent, active = get_window()
         if active is None:
             break
