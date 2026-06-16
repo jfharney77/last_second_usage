@@ -1,7 +1,4 @@
+For the slides2video project: [Integration] Structured export bundle (SRT captions + WebVTT + script JSON) — The pipeline already produces per-slide narration text exposed on `GET /api/jobs/{id}`. Add `GET /api/jobs/{id}/captions.srt` (and `.vtt`) generated from per-slide narration timed against each slide's audio duration, plus a `script.json` download. Makes the output uploadable to YouTube/LMS platforms with real subtitles and lets downstream tools consume narration without re-transcribing.
 # One idea per line. Lines starting with # are ignored.
 # The top idea is processed first and moved to ideas_done.txt when run.
 
-Pick out 5 products from Dell's website and build a page that summarizes those 5 with a video showcasing it.
-Build a single-file HTML pomodoro timer with desktop notifications
-Create a bash script that summarizes git repo activity for the last week
-Build a tiny Flask API that returns random programming quotes
