@@ -121,37 +121,89 @@ def find_tool(name: str) -> str:
     raise RuntimeError(f"'{name}' not found on PATH or in ~/.nvm/versions/node/*/bin")
 
 
+def _fetch_blocks() -> "list | None":
+    """Run `ccusage blocks --json` and return its blocks list.
+
+    Returns None on ANY failure — tool missing, subprocess error, non-zero
+    exit, empty/unparseable output, or an unexpected schema. The core safety
+    property is "stop spending when the limit is hit", so every uncertainty
+    here is resolved toward "no active window / do nothing" by the callers.
+    """
+    try:
+        npx = find_tool("npx")
+    except RuntimeError as e:
+        log(f"ccusage unavailable: {e}")
+        return None
+    try:
+        out = subprocess.run(
+            [npx, "-y", "ccusage@latest", "blocks", "--json"],
+            capture_output=True, text=True, timeout=120,
+        )
+    except (subprocess.SubprocessError, OSError) as e:
+        log(f"ccusage call failed: {e}")
+        return None
+    if out.returncode != 0:
+        log(f"ccusage exited {out.returncode}: {out.stderr.strip()[:200]}")
+        return None
+    if not (out.stdout or "").strip():
+        log("ccusage produced no output; treating as no active window.")
+        return None
+    try:
+        data = json.loads(out.stdout)
+    except ValueError:
+        log("ccusage output was not valid JSON; treating as no active window.")
+        return None
+    if not isinstance(data, dict):
+        return None
+    blocks = data.get("blocks", [])
+    if not isinstance(blocks, list):
+        return None
+    return blocks
+
+
 def get_window():
     """Return (minutes_left, percent_used, block) for the active 5h block.
 
     Returns (None, None, None) when there is no active block (no recent
-    Claude Code activity) — in that case there is no quota at risk of
-    expiring, so there is nothing to do.
+    Claude Code activity) or when the ccusage payload is missing/malformed —
+    in either case there is no quota we can safely act on, so callers do
+    nothing rather than risk a spend on bad data.
     """
-    out = subprocess.run(
-        [find_tool("npx"), "-y", "ccusage@latest", "blocks", "--json"],
-        capture_output=True, text=True, timeout=120,
-    )
-    if out.returncode != 0:
-        raise RuntimeError(f"ccusage failed: {out.stderr.strip()[:300]}")
-    blocks = json.loads(out.stdout).get("blocks", [])
+    blocks = _fetch_blocks()
+    if blocks is None:
+        return None, None, None
 
-    active = next((b for b in blocks if b.get("isActive")), None)
+    active = next((b for b in blocks
+                   if isinstance(b, dict) and b.get("isActive")), None)
     if active is None:
         return None, None, None
 
-    end = dt.datetime.fromisoformat(active["endTime"].replace("Z", "+00:00"))
+    try:
+        end = dt.datetime.fromisoformat(str(active["endTime"]).replace("Z", "+00:00"))
+    except (KeyError, TypeError, ValueError):
+        log("Active block has no usable endTime; treating as no active window.")
+        return None, None, None
     minutes_left = (end - dt.datetime.now(dt.timezone.utc)).total_seconds() / 60
 
+    active_tokens = active.get("totalTokens")
+    if not isinstance(active_tokens, (int, float)) or isinstance(active_tokens, bool):
+        log("Active block has no usable totalTokens; treating as no active window.")
+        return None, None, None
+
     if TOKEN_LIMIT != "auto":
-        limit = float(TOKEN_LIMIT)
+        try:
+            limit = float(TOKEN_LIMIT)
+        except ValueError:
+            limit = 0
     else:
         past = [b["totalTokens"] for b in blocks
-                if not b.get("isActive") and not b.get("isGap")]
+                if isinstance(b, dict) and not b.get("isActive") and not b.get("isGap")
+                and isinstance(b.get("totalTokens"), (int, float))
+                and not isinstance(b.get("totalTokens"), bool)]
         limit = max(past) if past else 0
     # percent is None when the allotment can't be sized (no completed block and
     # TOKEN_LIMIT=auto) — callers must treat that as "unknown", not "0% used".
-    percent = (active["totalTokens"] / limit * 100) if limit else None
+    percent = (active_tokens / limit * 100) if limit else None
     return minutes_left, percent, active
 
 
@@ -163,7 +215,10 @@ def get_backoff() -> "dt.datetime | None":
         return None
     try:
         return dt.datetime.fromisoformat(BACKOFF_FILE.read_text().strip())
-    except ValueError:
+    except (ValueError, OSError):
+        # Corrupt/empty/unreadable backoff file: fall back to "no backoff" so
+        # a garbled timestamp can never silently pin us off forever — but the
+        # caller still re-evaluates live conditions before any spend.
         return None
 
 
@@ -216,9 +271,12 @@ def _load_retries() -> dict:
     if not RETRIES_FILE.exists():
         return {}
     try:
-        return json.loads(RETRIES_FILE.read_text())
+        data = json.loads(RETRIES_FILE.read_text())
     except (ValueError, OSError):
         return {}
+    # A non-object payload (corruption, a hand-edit gone wrong) would break the
+    # .get()/.pop() callers; recover to an empty counter instead.
+    return data if isinstance(data, dict) else {}
 
 
 def bump_retry(idea: str) -> int:

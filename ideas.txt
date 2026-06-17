@@ -1,4 +1,3 @@
-For the slides2video project: [Integration] Structured export bundle (SRT captions + WebVTT + script JSON) — The pipeline already produces per-slide narration text exposed on `GET /api/jobs/{id}`. Add `GET /api/jobs/{id}/captions.srt` (and `.vtt`) generated from per-slide narration timed against each slide's audio duration, plus a `script.json` download. Makes the output uploadable to YouTube/LMS platforms with real subtitles and lets downstream tools consume narration without re-transcribing.
 # One idea per line. Lines starting with # are ignored.
 # The top idea is processed first and moved to ideas_done.txt when run.
 
