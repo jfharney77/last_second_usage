@@ -22,11 +22,41 @@ you haven't already used most of your allotment.
 ```bash
 cd last_second_usage
 
-python3 last_second.py status    # window status + pending ideas
-python3 last_second.py check     # evaluate once; run ideas if triggered
-python3 last_second.py watch     # poll every 60s (leave running in a terminal)
-python3 last_second.py run-one   # force-run the next idea now (testing)
+python3 last_second.py status            # window status (all providers) + pending ideas
+python3 last_second.py check             # evaluate once; run ideas if triggered
+python3 last_second.py watch             # poll every 60s (leave running in a terminal)
+python3 last_second.py run-one           # force-run the next idea on Claude now (testing)
+python3 last_second.py run-one copilot   # force-run the next idea on Copilot now
 ```
+
+## GitHub Copilot (second provider, opt-in)
+
+The same "don't waste it" idea applies to **GitHub Copilot premium requests**,
+which meter against a *monthly* allowance. Enable it with `COPILOT_ENABLED=1` and
+both services are watched together, share one idea queue, and appear on one
+dashboard.
+
+Copilot has no local transcript like ccusage, so usage is read from a small JSON
+document — either printed by `COPILOT_USAGE_CMD` or kept in `COPILOT_USAGE_FILE`
+(default `.copilot_usage.json`). Minimal shape:
+
+```json
+{ "used": 270, "limit": 300, "reset_at": "2026-07-01T00:00:00Z" }
+```
+
+`percent`/`percent_used` is accepted in place of `used`+`limit`; `quota`,
+`entitlement`, `included` are accepted aliases for `limit`; `resetAt`/`reset`/
+`quota_reset_date` for `reset_at`. Anything missing or malformed degrades to
+"no Copilot window / do nothing", exactly like the Claude path — it never spends
+on a bad reading.
+
+When `minutes_left <= COPILOT_THRESHOLD_MINUTES` (default 24h before reset) and
+usage is under `COPILOT_MAX_USAGE_PERCENT`, queued ideas run via the `copilot`
+CLI (`COPILOT_BIN`, default `copilot`) and their transcript is saved to
+`copilot_output.md` — which is how the dashboard attributes the run.
+
+Point `COPILOT_USAGE_CMD` at whatever exposes your real numbers, e.g. a
+`gh api` wrapper that prints the JSON above; the tool just consumes its stdout.
 
 ## Web dashboard
 
@@ -65,6 +95,13 @@ Add ideas by appending lines to `ideas.txt` (top idea runs first). Each run:
 | `SUGGESTIONS_FILE` | `../IDEAS_SUGGESTIONS.md` | Source of suggestions for auto-refill |
 | `CHECK_INTERVAL` | `60` | Watch-mode poll interval (seconds) |
 | `CLAUDE_FLAGS` | `--permission-mode acceptEdits` | Extra flags for `claude -p` |
+| `COPILOT_ENABLED` | `0` | `1` also monitors GitHub Copilot |
+| `COPILOT_THRESHOLD_MINUTES` | `1440` | Activate when ≤ this many minutes remain before Copilot's monthly reset |
+| `COPILOT_MAX_USAGE_PERCENT` | `=MAX_USAGE_PERCENT` | Don't spend Copilot quota past this |
+| `COPILOT_USAGE_FILE` | `.copilot_usage.json` | JSON usage doc to read |
+| `COPILOT_USAGE_CMD` | _(empty)_ | Shell cmd printing usage JSON (wins over the file) |
+| `COPILOT_BIN` | `copilot` | Copilot CLI used to run an idea |
+| `COPILOT_FLAGS` | `--allow-all-tools` | Extra flags for `copilot -p` |
 
 For fully autonomous runs (letting ideas execute shell commands without
 prompts) set `CLAUDE_FLAGS="--dangerously-skip-permissions"` — runs happen in

@@ -51,6 +51,18 @@
   .empty { padding: 24px; color: var(--dim); text-align: center; }
   #side { grid-column: 1 / -1; display: grid; grid-template-columns: 1fr 2fr; gap: 16px; }
   #pending li { padding: 7px 14px; border-bottom: 1px solid var(--border); font-size: 13px; }
+  #quota { grid-column: 1 / -1; }
+  #quota .body { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+                 gap: 14px; padding: 14px; }
+  .qcard { background: var(--bg); border: 1px solid var(--border); border-radius: 6px; padding: 12px 14px; }
+  .qcard.claude { border-left: 3px solid var(--claude); }
+  .qcard.copilot { border-left: 3px solid var(--copilot); }
+  .qcard .qhead { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; }
+  .qcard .qhead b { font-size: 14px; }
+  .qrow { display: flex; justify-content: space-between; font-size: 13px; color: var(--dim); margin: 3px 0; }
+  .qrow span:last-child { color: var(--text); }
+  .gauge { height: 6px; border-radius: 4px; background: #262a36; overflow: hidden; margin-top: 8px; }
+  .gauge > i { display: block; height: 100%; background: var(--accent); }
   @media (max-width: 1000px) { main, #side { grid-template-columns: 1fr; } }
 </style>
 </head>
@@ -60,6 +72,10 @@
   <span>past idea runs — Claude &amp; Copilot</span>
 </header>
 <main>
+  <div class="panel" id="quota">
+    <h2>Quota — live window status</h2>
+    <div class="body" id="quota-body"><div class="empty">Loading…</div></div>
+  </div>
   <div class="panel">
     <h2>Runs</h2>
     <div id="filters">
@@ -154,6 +170,48 @@ async function loadDetail(name) {
     </div>`;
 }
 
+function fmtMinutes(m) {
+  if (m == null) return "—";
+  if (m < 90) return `${m.toFixed(0)} min`;
+  const h = m / 60;
+  return h < 48 ? `${h.toFixed(1)} h` : `${(h / 24).toFixed(1)} d`;
+}
+
+function renderQuota(providers) {
+  const body = document.getElementById("quota-body");
+  if (!providers || !providers.length) {
+    body.innerHTML = '<div class="empty">No providers</div>';
+    return;
+  }
+  body.innerHTML = providers.map(p => {
+    const pct = p.percent == null ? null : p.percent;
+    const state = !p.active
+      ? '<span class="badge unknown">no window</span>'
+      : (p.triggered ? '<span class="badge ok">ACTIVE</span>'
+                     : '<span class="badge other">idle</span>');
+    const rows = p.active ? `
+      <div class="qrow"><span>Resets in</span><span>${fmtMinutes(p.minutes_left)}</span></div>
+      <div class="qrow"><span>Usage</span><span>${pct == null ? "unknown" : pct.toFixed(1) + "%"}</span></div>
+      ${pct == null ? "" : `<div class="gauge"><i style="width:${Math.min(100, pct)}%"></i></div>`}
+      ` : `<div class="qrow"><span>${esc(p.error || "no active usage window")}</span><span></span></div>`;
+    return `<div class="qcard ${esc(p.name)}">
+      <div class="qhead"><span class="badge ${esc(p.name)}">${esc(p.name)}</span>
+        <b>${esc(p.label)}</b> ${state}</div>
+      ${rows}
+    </div>`;
+  }).join("");
+}
+
+async function loadQuota() {
+  try {
+    const q = await (await fetch("/api/quota")).json();
+    renderQuota(q.providers);
+  } catch (e) {
+    document.getElementById("quota-body").innerHTML =
+      '<div class="empty">Quota unavailable</div>';
+  }
+}
+
 async function load() {
   const [runs, pending, log] = await Promise.all([
     fetch("/api/runs").then(r => r.json()),
@@ -171,7 +229,11 @@ async function load() {
 document.getElementById("f-provider").onchange = renderRuns;
 document.getElementById("f-status").onchange = renderRuns;
 load();
+loadQuota();
 setInterval(load, 30000);
+// Quota polls the live ccusage/Copilot sources, which is heavier, so refresh it
+// on a slower cadence than the filesystem-backed run list.
+setInterval(loadQuota, 120000);
 </script>
 </body>
 </html>

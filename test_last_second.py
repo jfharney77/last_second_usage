@@ -160,6 +160,100 @@ def test_explicit_token_limit(mock_ccusage, monkeypatch):
     assert percent == pytest.approx(25.0)
 
 
+# ---------- copilot usage window ----------
+#
+# The Copilot provider shares the safety contract: any missing/malformed usage
+# reading must degrade to (None, None, None) so no spend happens on bad data.
+
+def _iso_in(minutes):
+    return (dt.datetime.now(dt.timezone.utc) + dt.timedelta(minutes=minutes)).isoformat()
+
+
+@pytest.fixture
+def copilot_file(monkeypatch, tmp_path):
+    """Point the Copilot provider at a temp usage file and disable the cmd source."""
+    path = tmp_path / ".copilot_usage.json"
+    monkeypatch.setattr(ls, "COPILOT_USAGE_FILE", path)
+    monkeypatch.setattr(ls, "COPILOT_USAGE_CMD", "")
+    return path
+
+
+def test_copilot_no_source_no_window(copilot_file):
+    # File absent and no command configured -> simply no window, no crash.
+    assert ls.get_copilot_window() == (None, None, None)
+
+
+def test_copilot_used_limit_percent(copilot_file):
+    copilot_file.write_text(json.dumps({"used": 270, "limit": 300, "reset_at": _iso_in(600)}))
+    minutes_left, percent, meta = ls.get_copilot_window()
+    assert percent == pytest.approx(90.0)
+    assert 0 < minutes_left <= 600
+    assert meta["used"] == 270
+
+
+def test_copilot_explicit_percent_wins(copilot_file):
+    copilot_file.write_text(json.dumps({"percent": 42.5, "reset_at": _iso_in(120)}))
+    _, percent, _ = ls.get_copilot_window()
+    assert percent == pytest.approx(42.5)
+
+
+def test_copilot_reset_only_percent_unknown(copilot_file):
+    # Reset time present but no usage numbers -> percent unknown, not 0%.
+    copilot_file.write_text(json.dumps({"reset_at": _iso_in(30)}))
+    minutes_left, percent, meta = ls.get_copilot_window()
+    assert percent is None
+    assert meta is not None and minutes_left is not None
+
+
+def test_copilot_missing_reset_no_window(copilot_file):
+    copilot_file.write_text(json.dumps({"used": 10, "limit": 100}))  # no reset time
+    assert ls.get_copilot_window() == (None, None, None)
+
+
+def test_copilot_malformed_json_no_window(copilot_file):
+    copilot_file.write_text("{ not json")
+    assert ls.get_copilot_window() == (None, None, None)
+
+
+def test_copilot_alt_field_spellings(copilot_file):
+    # quota (not limit) + resetAt (not reset_at) must still parse.
+    copilot_file.write_text(json.dumps({"used": 50, "quota": 200, "resetAt": _iso_in(45)}))
+    _, percent, _ = ls.get_copilot_window()
+    assert percent == pytest.approx(25.0)
+
+
+def test_copilot_usage_cmd_source(monkeypatch):
+    monkeypatch.setattr(ls, "COPILOT_USAGE_CMD", "doesnt-matter")
+    monkeypatch.setattr(ls, "find_tool", lambda name: name)
+    payload = json.dumps({"percent": 88, "reset_at": _iso_in(10)})
+
+    def fake_run(*args, **kwargs):
+        return _proc(stdout=payload, returncode=0)
+    monkeypatch.setattr(ls.subprocess, "run", fake_run)
+    _, percent, _ = ls.get_copilot_window()
+    assert percent == pytest.approx(88.0)
+
+
+def test_copilot_provider_opt_in(monkeypatch):
+    monkeypatch.setattr(ls, "COPILOT_ENABLED", False)
+    assert [p.name for p in ls.providers()] == ["claude"]
+    monkeypatch.setattr(ls, "COPILOT_ENABLED", True)
+    assert [p.name for p in ls.providers()] == ["claude", "copilot"]
+
+
+# ---------- per-provider backoff isolation ----------
+
+def test_provider_backoff_files_are_isolated(tmp_path, monkeypatch):
+    claude_bo = tmp_path / ".limit_backoff"
+    copilot_bo = tmp_path / ".limit_backoff_copilot"
+    until = dt.datetime.now(dt.timezone.utc) + dt.timedelta(hours=3)
+    ls.set_backoff(until, copilot_bo)
+    assert ls.get_backoff(copilot_bo) == until
+    assert ls.get_backoff(claude_bo) is None  # Copilot's limit must not block Claude
+    ls.clear_backoff(copilot_bo)
+    assert ls.get_backoff(copilot_bo) is None
+
+
 # ---------- backoff get/set/clear ----------
 
 def test_backoff_round_trip(state_files):

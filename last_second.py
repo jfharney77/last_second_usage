@@ -7,11 +7,19 @@ files) and, when the reset is close and usage is still under a threshold,
 feeds ideas from ideas.txt to headless Claude Code (`claude -p`) so the
 remaining allotment is not wasted.
 
+A second provider, GitHub Copilot, can be monitored alongside Claude (opt-in
+via COPILOT_ENABLED=1). Copilot meters "premium requests" against a monthly
+allowance, so its usage is read from a small JSON document (printed by
+COPILOT_USAGE_CMD or kept in COPILOT_USAGE_FILE) and ideas are run with the
+`copilot` CLI when the monthly reset is near. Both services share one idea queue
+and one dashboard. See the Copilot env vars below.
+
 Commands:
-    status   Show window status: minutes left, percent used, pending ideas.
-    check    Single check; processes ideas while the trigger conditions hold.
-    watch    Loop forever, running a check every CHECK_INTERVAL seconds.
-    run-one  Process the next idea immediately, ignoring conditions (testing).
+    status            Window status for every provider + pending ideas.
+    check             Single check; processes ideas while conditions hold.
+    watch             Loop forever, running a check every CHECK_INTERVAL seconds.
+    run-one [prov]    Process the next idea now, ignoring conditions (testing).
+                      prov = claude (default) or copilot.
 
 Trigger conditions (env-overridable):
     THRESHOLD_MINUTES  default 45   - minutes left in the block to activate
@@ -22,6 +30,16 @@ Trigger conditions (env-overridable):
                                       by the time remaining in the block)
     CHECK_INTERVAL     default 60   - watch-mode polling interval (seconds)
     CLAUDE_FLAGS       default "--permission-mode acceptEdits"
+
+Copilot provider (all opt-in; ignored unless COPILOT_ENABLED is set):
+    COPILOT_ENABLED            default 0    - 1 enables Copilot monitoring
+    COPILOT_THRESHOLD_MINUTES  default 1440 - minutes before the monthly reset to
+                                              start burning remaining requests
+    COPILOT_MAX_USAGE_PERCENT  default =MAX_USAGE_PERCENT - skip if already past
+    COPILOT_USAGE_FILE  default .copilot_usage.json - JSON usage doc to read
+    COPILOT_USAGE_CMD   default ""   - shell cmd printing usage JSON (wins over file)
+    COPILOT_BIN         default copilot - Copilot CLI used to run an idea
+    COPILOT_FLAGS       default "--allow-all-tools"
 
 Keep-awake guard (WSL -> Windows host; no-op off WSL):
     KEEP_AWAKE              default 1   - 0 disables the guard entirely
@@ -47,13 +65,16 @@ import subprocess
 import sys
 import textwrap
 import time
+from dataclasses import dataclass
 from pathlib import Path
+from typing import Callable
 
 BASE_DIR = Path(__file__).resolve().parent
 IDEAS_FILE = BASE_DIR / "ideas.txt"
 DONE_FILE = BASE_DIR / "ideas_done.txt"
 RUNS_DIR = BASE_DIR / "runs"
-BACKOFF_FILE = BASE_DIR / ".limit_backoff"  # persists "wait until window reset" across checks
+BACKOFF_FILE = BASE_DIR / ".limit_backoff"  # persists "wait until window reset" across checks (Claude)
+COPILOT_BACKOFF_FILE = BASE_DIR / ".limit_backoff_copilot"  # same, for the Copilot provider
 RETRIES_FILE = BASE_DIR / ".idea_retries.json"  # per-idea timeout retry counts
 SUGGESTIONS_FILE = Path(os.getenv("SUGGESTIONS_FILE", str(BASE_DIR.parent / "IDEAS_SUGGESTIONS.md")))
 
@@ -65,6 +86,21 @@ MAX_IDEA_RETRIES = int(os.getenv("MAX_IDEA_RETRIES", "2"))  # timeout requeues b
 REFILL_MINUTES = float(os.getenv("REFILL_MINUTES", "60"))  # auto-pull a suggestion when idle queue & <= this many min left
 CHECK_INTERVAL = int(os.getenv("CHECK_INTERVAL", "60"))
 CLAUDE_FLAGS = os.getenv("CLAUDE_FLAGS", "--permission-mode acceptEdits").split()
+
+# ---------- Copilot provider (optional second service) ----------
+# GitHub Copilot meters "premium requests" against a *monthly* allowance rather
+# than Claude's rolling 5-hour token block, and there is no stable local
+# transcript to read the way ccusage does. So Copilot usage is sourced from a
+# small JSON document — either printed by COPILOT_USAGE_CMD (e.g. a `gh api`
+# wrapper) or kept in COPILOT_USAGE_FILE. Anything missing/malformed degrades to
+# "no window / do nothing", exactly like the Claude path.
+COPILOT_ENABLED = os.getenv("COPILOT_ENABLED", "0").strip().lower() not in ("0", "", "false", "no")
+COPILOT_THRESHOLD_MINUTES = float(os.getenv("COPILOT_THRESHOLD_MINUTES", "1440"))  # default 24h before reset
+COPILOT_MAX_USAGE_PERCENT = float(os.getenv("COPILOT_MAX_USAGE_PERCENT", str(MAX_USAGE_PERCENT)))
+COPILOT_USAGE_FILE = Path(os.getenv("COPILOT_USAGE_FILE", str(BASE_DIR / ".copilot_usage.json")))
+COPILOT_USAGE_CMD = os.getenv("COPILOT_USAGE_CMD", "").strip()  # optional shell cmd printing usage JSON
+COPILOT_BIN = os.getenv("COPILOT_BIN", "copilot")  # GitHub Copilot CLI binary
+COPILOT_FLAGS = os.getenv("COPILOT_FLAGS", "--allow-all-tools").split()
 
 IDEA_PROMPT = """\
 You are doing opportunistic work on a queued idea while spare Claude Code
@@ -207,14 +243,122 @@ def get_window():
     return minutes_left, percent, active
 
 
-# ---------- limit backoff ----------
+# ---------- Copilot usage window ----------
 
-def get_backoff() -> "dt.datetime | None":
-    """Time (UTC) to wait until before trying again, or None if no backoff."""
-    if not BACKOFF_FILE.exists():
+def _parse_iso(value) -> "dt.datetime | None":
+    """Parse an ISO-8601 string (with a trailing Z) to an aware UTC datetime."""
+    try:
+        parsed = dt.datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except (TypeError, ValueError):
+        return None
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=dt.timezone.utc)
+
+
+def _fetch_copilot_usage() -> "dict | None":
+    """Load the raw Copilot usage document, or None on ANY problem.
+
+    Source precedence: COPILOT_USAGE_CMD (shell command printing JSON) over
+    COPILOT_USAGE_FILE. Mirrors `_fetch_blocks`: every uncertainty resolves to
+    "no usable data" so the caller never spends on a bad reading.
+    """
+    text = None
+    if COPILOT_USAGE_CMD:
+        try:
+            out = subprocess.run(
+                COPILOT_USAGE_CMD, shell=True,
+                capture_output=True, text=True, timeout=60,
+            )
+        except (subprocess.SubprocessError, OSError) as e:
+            log(f"Copilot usage command failed: {e}")
+            return None
+        if out.returncode != 0:
+            log(f"Copilot usage command exited {out.returncode}: {out.stderr.strip()[:200]}")
+            return None
+        text = out.stdout
+    elif COPILOT_USAGE_FILE.exists():
+        try:
+            text = COPILOT_USAGE_FILE.read_text()
+        except OSError as e:
+            log(f"Copilot usage file unreadable: {e}")
+            return None
+    else:
+        return None  # no source configured; Copilot simply has no window
+
+    if not (text or "").strip():
         return None
     try:
-        return dt.datetime.fromisoformat(BACKOFF_FILE.read_text().strip())
+        data = json.loads(text)
+    except ValueError:
+        log("Copilot usage was not valid JSON; treating as no window.")
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def parse_copilot_usage(data: dict) -> "tuple | None":
+    """Normalize a Copilot usage dict to (percent_used, reset_at) or None.
+
+    Tolerates a few field spellings so it can sit on top of `gh api` output or a
+    hand-maintained file. percent is None when the allowance can't be sized
+    (only a reset time is known) — treated as "unknown", never "0% used".
+
+      reset:   reset_at | resetAt | reset | quota_reset_date   (required)
+      percent: percent | percent_used | percentUsed            (preferred)
+      else:    used / (limit | quota | entitlement | included)
+    """
+    reset_raw = next((data[k] for k in
+                      ("reset_at", "resetAt", "reset", "quota_reset_date")
+                      if data.get(k)), None)
+    if reset_raw is None:
+        return None
+    reset_at = _parse_iso(reset_raw)
+    if reset_at is None:
+        return None
+
+    def _num(value) -> "float | None":
+        return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else None
+
+    percent = next((_num(data[k]) for k in ("percent", "percent_used", "percentUsed")
+                    if _num(data.get(k)) is not None), None)
+    if percent is None:
+        used = _num(data.get("used"))
+        limit = next((_num(data[k]) for k in ("limit", "quota", "entitlement", "included")
+                      if _num(data.get(k)) is not None), None)
+        if used is not None and limit:
+            percent = used / limit * 100
+    return percent, reset_at
+
+
+def get_copilot_window():
+    """Return (minutes_left, percent_used, meta) for the Copilot allowance.
+
+    Returns (None, None, None) when no usage source is configured or the
+    document is missing/malformed — there is then no Copilot quota to act on.
+    The returned meta carries a normalized ISO `reset_at` plus the raw fields
+    so status/backoff code can reuse them.
+    """
+    data = _fetch_copilot_usage()
+    if data is None:
+        return None, None, None
+    parsed = parse_copilot_usage(data)
+    if parsed is None:
+        log("Copilot usage has no usable reset time; treating as no window.")
+        return None, None, None
+    percent, reset_at = parsed
+    minutes_left = (reset_at - dt.datetime.now(dt.timezone.utc)).total_seconds() / 60
+    meta = dict(data)
+    meta["reset_at"] = reset_at.isoformat()
+    return minutes_left, percent, meta
+
+
+# ---------- limit backoff ----------
+
+def get_backoff(path: "Path | None" = None) -> "dt.datetime | None":
+    """Time (UTC) to wait until before trying again, or None if no backoff."""
+    path = path or BACKOFF_FILE
+    if not path.exists():
+        return None
+    try:
+        return dt.datetime.fromisoformat(path.read_text().strip())
     except (ValueError, OSError):
         # Corrupt/empty/unreadable backoff file: fall back to "no backoff" so
         # a garbled timestamp can never silently pin us off forever — but the
@@ -222,12 +366,12 @@ def get_backoff() -> "dt.datetime | None":
         return None
 
 
-def set_backoff(until: dt.datetime) -> None:
-    BACKOFF_FILE.write_text(until.isoformat())
+def set_backoff(until: dt.datetime, path: "Path | None" = None) -> None:
+    (path or BACKOFF_FILE).write_text(until.isoformat())
 
 
-def clear_backoff() -> None:
-    BACKOFF_FILE.unlink(missing_ok=True)
+def clear_backoff(path: "Path | None" = None) -> None:
+    (path or BACKOFF_FILE).unlink(missing_ok=True)
 
 
 # ---------- idea queue ----------
@@ -351,28 +495,90 @@ def slugify(text: str) -> str:
 
 
 LIMIT_PATTERN = re.compile(r"hit your session limit|usage limit reached", re.I)
+COPILOT_LIMIT_PATTERN = re.compile(
+    r"quota exceeded|premium request|usage limit|rate limit|insufficient quota", re.I)
 
 
-def run_idea(idea: str, time_budget_s: int) -> str:
+@dataclass
+class Provider:
+    """A monitored service: how to read its window and how to run an idea on it.
+
+    The two providers share the entire queue/retry/backoff machinery; only the
+    quota source, the CLI invocation, the transcript filename (which is also how
+    webapp attributes a run dir), and the "limit hit" signature differ.
+    """
+    name: str                                       # "claude" / "copilot"
+    label: str                                      # human label for status output
+    output_name: str                                # transcript file written per run
+    error_name: str                                 # stderr file written on failure
+    limit_pattern: "re.Pattern"                     # marks a quota-limit failure
+    threshold_minutes: float                        # fire when <= this many min remain
+    max_usage_percent: float                        # skip if usage already >= this
+    backoff_file: Path                              # per-provider limit backoff
+    get_window: Callable[[], tuple]                 # () -> (minutes_left, percent, meta)
+    build_cmd: Callable[[str], list]                # (idea) -> argv for the run
+    reset_of: Callable[[dict], "dt.datetime | None"]  # (meta) -> window reset time
+
+
+CLAUDE_PROVIDER = Provider(
+    name="claude", label="Claude Code",
+    output_name="claude_output.md", error_name="claude_error.log",
+    limit_pattern=LIMIT_PATTERN,
+    threshold_minutes=THRESHOLD_MINUTES, max_usage_percent=MAX_USAGE_PERCENT,
+    backoff_file=BACKOFF_FILE,
+    get_window=lambda: get_window(),
+    build_cmd=lambda idea: [find_tool("claude"), "-p", IDEA_PROMPT.format(idea=idea), *CLAUDE_FLAGS],
+    reset_of=lambda meta: _parse_iso(meta.get("endTime")),
+)
+
+COPILOT_PROVIDER = Provider(
+    name="copilot", label="GitHub Copilot",
+    output_name="copilot_output.md", error_name="copilot_error.log",
+    limit_pattern=COPILOT_LIMIT_PATTERN,
+    threshold_minutes=COPILOT_THRESHOLD_MINUTES, max_usage_percent=COPILOT_MAX_USAGE_PERCENT,
+    backoff_file=COPILOT_BACKOFF_FILE,
+    get_window=lambda: get_copilot_window(),
+    build_cmd=lambda idea: [find_tool(COPILOT_BIN), "-p", IDEA_PROMPT.format(idea=idea), *COPILOT_FLAGS],
+    reset_of=lambda meta: _parse_iso(meta.get("reset_at")),
+)
+
+
+def providers() -> "list[Provider]":
+    """Enabled providers, in evaluation order. Claude is always on; Copilot is
+    opt-in (COPILOT_ENABLED) so the default behavior is unchanged."""
+    provs = [CLAUDE_PROVIDER]
+    if COPILOT_ENABLED:
+        provs.append(COPILOT_PROVIDER)
+    return provs
+
+
+def provider_by_name(name: str) -> Provider:
+    for p in (CLAUDE_PROVIDER, COPILOT_PROVIDER):
+        if p.name == name:
+            return p
+    raise SystemExit(f"unknown provider: {name!r} (expected 'claude' or 'copilot')")
+
+
+def run_idea(provider: Provider, idea: str, time_budget_s: int) -> str:
     run_dir = RUNS_DIR / f"{dt.datetime.now():%Y%m%d-%H%M%S}-{slugify(idea)}"
     run_dir.mkdir(parents=True)
-    log(f"Running idea in {run_dir.name} (budget {time_budget_s}s): {idea}")
+    log(f"[{provider.name}] Running idea in {run_dir.name} (budget {time_budget_s}s): {idea}")
 
-    cmd = [find_tool("claude"), "-p", IDEA_PROMPT.format(idea=idea), *CLAUDE_FLAGS]
+    cmd = provider.build_cmd(idea)
     try:
         result = subprocess.run(
             cmd, cwd=run_dir, capture_output=True, text=True,
             timeout=time_budget_s,
         )
-        (run_dir / "claude_output.md").write_text(result.stdout)
+        (run_dir / provider.output_name).write_text(result.stdout)
         if result.returncode != 0:
-            (run_dir / "claude_error.log").write_text(result.stderr)
-        if result.returncode != 0 and LIMIT_PATTERN.search(result.stdout + result.stderr):
+            (run_dir / provider.error_name).write_text(result.stderr)
+        if result.returncode != 0 and provider.limit_pattern.search(result.stdout + result.stderr):
             status = "limit-requeued"
         else:
             status = "ok" if result.returncode == 0 else f"exit-{result.returncode}"
     except subprocess.TimeoutExpired as e:
-        (run_dir / "claude_output.md").write_text(
+        (run_dir / provider.output_name).write_text(
             (e.stdout or b"").decode() if isinstance(e.stdout, bytes) else (e.stdout or ""))
         status = "timeout"
 
@@ -389,101 +595,126 @@ def run_idea(idea: str, time_budget_s: int) -> str:
     elif status == "ok":
         clear_retry(idea)
     mark_done(idea, status, run_dir)
-    log(f"Idea finished with status: {status}")
+    log(f"[{provider.name}] Idea finished with status: {status}")
     return status
 
 
 # ---------- commands ----------
 
-def cmd_status() -> None:
-    minutes_left, percent, active = get_window()
-    ideas = pending_ideas()
+def _status_for(provider: Provider) -> None:
+    """Print one provider's window block for `cmd_status`."""
+    minutes_left, percent, active = provider.get_window()
+    print(_c(f"{provider.label} ({provider.name})", "1"))
     if active is None:
-        print("No active usage window (no recent Claude Code activity).")
+        print("  No active usage window.")
+        return
+    print(f"  Resets in     : {minutes_left:8.1f} min  "
+          f"{_bar(minutes_left, provider.threshold_minutes)}")
+    if provider.name == "claude":
+        print(f"  Tokens used   : {active['totalTokens']:,}")
     else:
-        print(f"Window resets in : {minutes_left:6.1f} min  "
-              f"{_bar(minutes_left, THRESHOLD_MINUTES)}")
-        print(f"Tokens used      : {active['totalTokens']:,}")
-        if percent is None:
-            print("Usage estimate   : unknown (no completed block to size the "
-                  "allotment; set TOKEN_LIMIT to enable the usage cap)")
-            triggered = minutes_left <= THRESHOLD_MINUTES
-        else:
-            print(f"Usage estimate   : {_pct_color(percent)} of allotment "
-                  f"({'auto' if TOKEN_LIMIT == 'auto' else TOKEN_LIMIT} limit)")
-            triggered = minutes_left <= THRESHOLD_MINUTES and percent < MAX_USAGE_PERCENT
-        state = _c("ACTIVE", "32", "1") if triggered else _c("idle", "2")
-        print(f"Trigger          : {state} "
-              f"(fires at <= {THRESHOLD_MINUTES:g} min left and < {MAX_USAGE_PERCENT:g}% used)")
-    print(f"Pending ideas    : {len(ideas)}")
+        used = active.get("used")
+        limit = next((active[k] for k in ("limit", "quota", "entitlement", "included")
+                      if isinstance(active.get(k), (int, float))), None)
+        if isinstance(used, (int, float)) and limit:
+            print(f"  Requests used : {used:,} / {limit:,}")
+    if percent is None:
+        print("  Usage estimate: unknown (allotment not sized; usage cap disabled)")
+        triggered = minutes_left <= provider.threshold_minutes
+    else:
+        print(f"  Usage estimate: {_pct_color(percent)} of allotment")
+        triggered = (minutes_left <= provider.threshold_minutes
+                     and percent < provider.max_usage_percent)
+    state = _c("ACTIVE", "32", "1") if triggered else _c("idle", "2")
+    print(f"  Trigger       : {state} (fires at <= {provider.threshold_minutes:g} min "
+          f"left and < {provider.max_usage_percent:g}% used)")
+
+
+def cmd_status() -> None:
+    for provider in providers():
+        _status_for(provider)
+        print()
+    ideas = pending_ideas()
+    print(f"Pending ideas    : {len(ideas)} (shared queue)")
     for idea in ideas[:5]:
         print(f"  - {idea}")
 
 
-def cmd_check() -> bool:
-    """One trigger evaluation. Processes ideas while conditions hold."""
-    minutes_left, percent, active = get_window()
+def process_provider(provider: Provider) -> bool:
+    """One trigger evaluation for a single provider. Processes ideas from the
+    shared queue while that provider's conditions hold. Generalized from the
+    original Claude-only check; the Claude path is unchanged when run alone."""
+    minutes_left, percent, active = provider.get_window()
     if active is None:
-        log("No active window; nothing to do.")
-        clear_backoff()  # old block ended; any prior limit no longer applies
+        log(f"[{provider.name}] No active window; nothing to do.")
+        clear_backoff(provider.backoff_file)  # old window ended; any prior limit no longer applies
         return False
     pct_str = "usage unknown" if percent is None else f"{percent:.1f}% used"
-    log(f"{minutes_left:.1f} min left, {pct_str}, "
+    log(f"[{provider.name}] {minutes_left:.1f} min left, {pct_str}, "
         f"{len(pending_ideas())} idea(s) pending")
     if percent is None:
-        log("Cannot size the allotment (no completed block); usage cap disabled. "
-            "Set TOKEN_LIMIT to enforce MAX_USAGE_PERCENT.")
+        log(f"[{provider.name}] Cannot size the allotment; usage cap disabled.")
 
-    backoff = get_backoff()
+    backoff = get_backoff(provider.backoff_file)
     now = dt.datetime.now(dt.timezone.utc)
     if backoff is not None and now < backoff:
-        log(f"Usage limit hit earlier; backing off until window resets "
+        log(f"[{provider.name}] Usage limit hit earlier; backing off until window resets "
             f"(~{(backoff - now).total_seconds() / 60:.0f} min).")
         return False
     if backoff is not None:
-        clear_backoff()  # window has reset; resume normally
+        clear_backoff(provider.backoff_file)  # window has reset; resume normally
 
     # Auto-refill: if the queue is idle but the refresh is near (and quota remains),
     # pull a random suggestion so the about-to-expire allotment isn't wasted.
     if (not pending_ideas()
             and minutes_left <= REFILL_MINUTES
-            and (percent is None or percent < MAX_USAGE_PERCENT)):
+            and (percent is None or percent < provider.max_usage_percent)):
         idea = refill_from_suggestions()
         if idea:
-            log(f"Queue empty with {minutes_left:.0f} min left (<= {REFILL_MINUTES:g}); "
-                f"auto-refilled from suggestions: {idea[:80]}...")
+            log(f"[{provider.name}] Queue empty with {minutes_left:.0f} min left "
+                f"(<= {REFILL_MINUTES:g}); auto-refilled from suggestions: {idea[:80]}...")
         else:
-            log("Queue empty and refresh near, but no suggestions available to refill.")
+            log(f"[{provider.name}] Queue empty and refresh near, but no suggestions to refill.")
 
     did_work = False
     while True:
-        if minutes_left > THRESHOLD_MINUTES:
+        if minutes_left > provider.threshold_minutes:
             break
-        if percent is not None and percent >= MAX_USAGE_PERCENT:
-            log(f"Usage {percent:.1f}% >= {MAX_USAGE_PERCENT:g}% - not spending more.")
+        if percent is not None and percent >= provider.max_usage_percent:
+            log(f"[{provider.name}] Usage {percent:.1f}% >= {provider.max_usage_percent:g}% "
+                f"- not spending more.")
             break
         idea = pop_idea()
         if idea is None:
-            log("Idea queue is empty.")
+            log(f"[{provider.name}] Idea queue is empty.")
             break
         budget = min(IDEA_TIMEOUT, max(60, int(minutes_left * 60)))
-        status = run_idea(idea, budget)
+        status = run_idea(provider, idea, budget)
         did_work = True
         if status == "limit-requeued":
-            reset_at = dt.datetime.fromisoformat(active["endTime"].replace("Z", "+00:00"))
-            set_backoff(reset_at)
-            log(f"Session limit hit; idea re-queued. Backing off until the window "
-                f"resets at {reset_at.astimezone():%H:%M} (no retries until then).")
+            reset_at = provider.reset_of(active) or now
+            set_backoff(reset_at, provider.backoff_file)
+            log(f"[{provider.name}] Usage limit hit; idea re-queued. Backing off until the "
+                f"window resets at {reset_at.astimezone():%H:%M} (no retries until then).")
             break
-        minutes_left, percent, active = get_window()
+        minutes_left, percent, active = provider.get_window()
         if active is None:
             break
     return did_work
 
 
+def cmd_check() -> bool:
+    """One trigger evaluation across every enabled provider."""
+    did_work = False
+    for provider in providers():
+        if process_provider(provider):
+            did_work = True
+    return did_work
+
+
 def cmd_watch() -> None:
-    log(f"Watching usage window (every {CHECK_INTERVAL}s; trigger at "
-        f"<= {THRESHOLD_MINUTES:g} min left and < {MAX_USAGE_PERCENT:g}% used). Ctrl+C to stop.")
+    names = ", ".join(p.name for p in providers())
+    log(f"Watching usage windows (every {CHECK_INTERVAL}s; providers: {names}). Ctrl+C to stop.")
     while True:
         try:
             cmd_check()
@@ -492,12 +723,13 @@ def cmd_watch() -> None:
         time.sleep(CHECK_INTERVAL)
 
 
-def cmd_run_one() -> None:
+def cmd_run_one(provider_name: str = "claude") -> None:
+    provider = provider_by_name(provider_name)
     idea = pop_idea()
     if idea is None:
         print("No pending ideas in ideas.txt")
         sys.exit(1)
-    run_idea(idea, IDEA_TIMEOUT)
+    run_idea(provider, idea, IDEA_TIMEOUT)
 
 
 def main() -> None:
@@ -509,7 +741,7 @@ def main() -> None:
     elif cmd == "watch":
         cmd_watch()
     elif cmd == "run-one":
-        cmd_run_one()
+        cmd_run_one(sys.argv[2] if len(sys.argv) > 2 else "claude")
     else:
         print(__doc__)
         sys.exit(2)

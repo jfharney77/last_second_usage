@@ -11,6 +11,7 @@ Run:  python3 webapp/app.py   (serves on http://localhost:8400)
 import datetime as dt
 import os
 import re
+import sys
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException
@@ -18,6 +19,7 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
 BASE_DIR = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(BASE_DIR))  # so we can reuse last_second's provider logic
 RUNS_DIR = BASE_DIR / "runs"
 DONE_FILE = BASE_DIR / "ideas_done.txt"
 IDEAS_FILE = BASE_DIR / "ideas.txt"
@@ -139,6 +141,47 @@ def get_pending():
         ideas = [ln.strip() for ln in IDEAS_FILE.read_text().splitlines()
                  if ln.strip() and not ln.strip().startswith("#")]
     return {"ideas": ideas}
+
+
+@app.get("/api/quota")
+def get_quota():
+    """Live per-provider window status (Claude + Copilot), reusing last_second.
+
+    Each provider is read independently; a failure or missing source for one
+    surfaces as active=false rather than failing the whole response, so a
+    Copilot misconfiguration never hides Claude's status.
+    """
+    import last_second as ls  # imported lazily so the dashboard loads even if it's busy
+
+    providers = []
+    for p in ls.providers():
+        entry = {
+            "name": p.name,
+            "label": p.label,
+            "threshold_minutes": p.threshold_minutes,
+            "max_usage_percent": p.max_usage_percent,
+            "active": False,
+            "minutes_left": None,
+            "percent": None,
+            "triggered": False,
+        }
+        try:
+            minutes_left, percent, meta = p.get_window()
+        except Exception as e:  # never let one provider break the dashboard
+            entry["error"] = str(e)
+            providers.append(entry)
+            continue
+        if meta is not None:
+            entry["active"] = True
+            entry["minutes_left"] = round(minutes_left, 1) if minutes_left is not None else None
+            entry["percent"] = round(percent, 1) if percent is not None else None
+            entry["triggered"] = (
+                minutes_left is not None
+                and minutes_left <= p.threshold_minutes
+                and (percent is None or percent < p.max_usage_percent)
+            )
+        providers.append(entry)
+    return {"providers": providers}
 
 
 @app.get("/api/log")
