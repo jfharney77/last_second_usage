@@ -9,6 +9,7 @@ Run:  python3 webapp/app.py   (serves on http://localhost:8400)
 """
 
 import datetime as dt
+import difflib
 import os
 import re
 import sys
@@ -189,6 +190,74 @@ def get_log(lines: int = 100):
     if not WATCH_LOG.exists():
         return {"lines": []}
     return {"lines": WATCH_LOG.read_text().splitlines()[-max(1, min(lines, 2000)):]}
+
+
+@app.get("/api/token-cache")
+def get_token_cache():
+    """Return the cached Claude token limit + age without re-running ccusage."""
+    import last_second as ls
+    return ls.get_token_cache()
+
+
+@app.get("/api/runs/{name}/diff")
+def get_run_diff(name: str):
+    """Git-style unified diff of this run vs the previous run (same provider/idea if possible)."""
+    run_dir = safe_run_dir(name)
+    meta = parse_done_file().get(name, {})
+    provider = detect_provider(run_dir)
+    idea = meta.get("idea", "")
+
+    def find_previous():
+        if not RUNS_DIR.exists():
+            return None
+        candidates = []
+        for p in RUNS_DIR.iterdir():
+            if not p.is_dir() or p.name == name or p.name == "summary.json":
+                continue
+            m = parse_done_file().get(p.name, {})
+            candidates.append((p, m))
+        # Prefer same provider, then same idea, then most recent.
+        candidates.sort(key=lambda x: x[0].name, reverse=True)
+        for p, m in candidates:
+            if detect_provider(p) == provider and m.get("idea") == idea:
+                return p
+        for p, m in candidates:
+            if detect_provider(p) == provider:
+                return p
+        return candidates[0][0] if candidates else None
+
+    prev_dir = find_previous()
+    if prev_dir is None:
+        return {"diff": "No previous run available to diff against.", "against": None}
+
+    files = sorted({p.relative_to(run_dir) for p in run_dir.rglob("*")
+                    if p.is_file() and "__pycache__" not in p.parts})
+    prev_files = sorted({p.relative_to(prev_dir) for p in prev_dir.rglob("*")
+                         if p.is_file() and "__pycache__" not in p.parts})
+    all_files = sorted(set(files) | set(prev_files))
+
+    hunks = []
+    for rel in all_files:
+        a_path = run_dir / rel
+        b_path = prev_dir / rel
+        a_text = a_path.read_text(errors="replace") if a_path.exists() else ""
+        b_text = b_path.read_text(errors="replace") if b_path.exists() else ""
+        if a_text == b_text:
+            continue
+        a_lines = a_text.splitlines()
+        b_lines = b_text.splitlines()
+        diff = list(difflib.unified_diff(
+            b_lines, a_lines,
+            fromfile=f"{prev_dir.name}/{rel}",
+            tofile=f"{run_dir.name}/{rel}",
+            lineterm="",
+        ))
+        if diff:
+            hunks.append("\n".join(diff))
+
+    if not hunks:
+        return {"diff": "No file changes between runs.", "against": prev_dir.name}
+    return {"diff": "\n\n".join(hunks), "against": prev_dir.name}
 
 
 @app.get("/")

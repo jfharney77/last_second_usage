@@ -75,6 +75,7 @@
   <div class="panel" id="quota">
     <h2>Quota — live window status</h2>
     <div class="body" id="quota-body"><div class="empty">Loading…</div></div>
+    <div class="body" id="token-cache" style="border-top:1px solid var(--border); padding-top:10px; font-size:12px; color:var(--dim)">Loading cached token limit…</div>
   </div>
   <div class="panel">
     <h2>Runs</h2>
@@ -159,15 +160,32 @@ async function loadDetail(name) {
         <span class="badge ${statusClass(d.status)}">${esc(d.status)}</span>
         ${d.finished_at ? `<span>finished ${esc(d.finished_at)}</span>` : ""}
         <span>${esc(d.name)}</span>
+        <button onclick="loadDiff('${esc(d.name)}')" style="margin-left:auto;background:var(--bg);border:1px solid var(--border);color:var(--text);border-radius:4px;padding:2px 8px;cursor:pointer;font-size:12px">Diff vs previous</button>
       </div>
       ${sec("Summary", d.summary)}
       ${sec("Transcript", d.output)}
       ${sec("Error log", d.error)}
+      <section id="diff-section" style="display:none"><h4>Diff vs previous run</h4>
+        <div class="meta" id="diff-against" style="margin-bottom:6px"></div>
+        <pre id="diff-output"></pre>
+      </section>
       <section><h4>Files (${d.files.length})</h4>
         <ul class="files">${d.files.map(f =>
           `<li>${esc(f.path)} <span>(${f.size.toLocaleString()} B)</span></li>`).join("")}</ul>
       </section>
     </div>`;
+}
+
+async function loadDiff(name) {
+  const d = await (await fetch(`/api/runs/${encodeURIComponent(name)}/diff`)).json();
+  const section = document.getElementById("diff-section");
+  const output = document.getElementById("diff-output");
+  const against = document.getElementById("diff-against");
+  if (section) {
+    section.style.display = "block";
+    output.textContent = d.diff;
+    against.textContent = d.against ? `against ${esc(d.against)}` : "";
+  }
 }
 
 function fmtMinutes(m) {
@@ -209,6 +227,17 @@ async function loadQuota() {
   } catch (e) {
     document.getElementById("quota-body").innerHTML =
       '<div class="empty">Quota unavailable</div>';
+  }
+  try {
+    const c = await (await fetch("/api/token-cache")).json();
+    const el = document.getElementById("token-cache");
+    if (c.limit) {
+      el.innerHTML = `Cached token limit: <b>${Number(c.limit).toLocaleString()}</b> tokens · ${c.percent != null ? c.percent.toFixed(1) + "% used" : "usage unknown"} · ${c.age_text || ""}`;
+    } else {
+      el.textContent = "No cached token limit yet — run a status check first.";
+    }
+  } catch (e) {
+    document.getElementById("token-cache").textContent = "Token cache unavailable";
   }
 }
 

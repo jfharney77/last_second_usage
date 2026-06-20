@@ -20,6 +20,8 @@ Commands:
     watch             Loop forever, running a check every CHECK_INTERVAL seconds.
     run-one [prov]    Process the next idea now, ignoring conditions (testing).
                       prov = claude (default) or copilot.
+    prioritize        Re-order ideas.txt by estimated impact/effort.
+    generate          Generate ideas now if the queue is low (normally auto-runs during check).
 
 Trigger conditions (env-overridable):
     THRESHOLD_MINUTES  default 45   - minutes left in the block to activate
@@ -76,6 +78,7 @@ RUNS_DIR = BASE_DIR / "runs"
 BACKOFF_FILE = BASE_DIR / ".limit_backoff"  # persists "wait until window reset" across checks (Claude)
 COPILOT_BACKOFF_FILE = BASE_DIR / ".limit_backoff_copilot"  # same, for the Copilot provider
 RETRIES_FILE = BASE_DIR / ".idea_retries.json"  # per-idea timeout retry counts
+TOKEN_CACHE_FILE = BASE_DIR / ".token_cache.json"  # cached token limit + age
 SUGGESTIONS_FILE = Path(os.getenv("SUGGESTIONS_FILE", str(BASE_DIR.parent / "IDEAS_SUGGESTIONS.md")))
 
 THRESHOLD_MINUTES = float(os.getenv("THRESHOLD_MINUTES", "45"))
@@ -240,7 +243,37 @@ def get_window():
     # percent is None when the allotment can't be sized (no completed block and
     # TOKEN_LIMIT=auto) — callers must treat that as "unknown", not "0% used".
     percent = (active_tokens / limit * 100) if limit else None
+
+    # Persist the computed limit so the dashboard can show it without re-running ccusage.
+    if limit:
+        try:
+            TOKEN_CACHE_FILE.write_text(json.dumps({
+                "limit": limit,
+                "active_tokens": active_tokens,
+                "percent": percent,
+                "cached_at": dt.datetime.now(dt.timezone.utc).isoformat(),
+                "end_time": active.get("endTime"),
+            }))
+        except OSError:
+            pass
+
     return minutes_left, percent, active
+
+
+def get_token_cache() -> dict:
+    """Return the last cached token-limit value, percent, and age."""
+    if not TOKEN_CACHE_FILE.exists():
+        return {}
+    try:
+        data = json.loads(TOKEN_CACHE_FILE.read_text())
+        cached_at = _parse_iso(data.get("cached_at"))
+        if cached_at:
+            age_seconds = (dt.datetime.now(dt.timezone.utc) - cached_at).total_seconds()
+            data["age_seconds"] = age_seconds
+            data["age_text"] = f"{age_seconds:.0f}s ago" if age_seconds < 120 else f"{age_seconds/60:.1f}m ago"
+        return data
+    except (ValueError, OSError):
+        return {}
 
 
 # ---------- Copilot usage window ----------
@@ -456,6 +489,180 @@ def parse_suggestions() -> list[str]:
     return ideas
 
 
+# ---------- smart idea prioritization ----------
+
+IMPACT_KEYWORDS = {
+    "new capability": 3,
+    "integration": 2,
+    "ux": 1,
+    "robustness": 2,
+    "performance": 2,
+    "polish": 1,
+    "dev ergo": 1,
+    "docs": 1,
+    "new tutorial": 2,
+}
+
+EFFORT_KEYWORDS = {
+    "web ui": 3,
+    "dashboard": 3,
+    "new tutorial": 3,
+    "new capability": 2,
+    "integration": 2,
+    "dev ergo": 1,
+    "polish": 1,
+    "docs": 1,
+    "ux": 1,
+}
+
+
+def score_idea(idea: str, recent: set[str]) -> float:
+    """Score an idea by estimated impact/effort. Higher is better (more impact, less effort)."""
+    text = idea.lower()
+    impact = sum(score for kw, score in IMPACT_KEYWORDS.items() if kw in text)
+    effort = sum(score for kw, score in EFFORT_KEYWORDS.items() if kw in text)
+    # Reward impact; penalize effort.
+    score = impact * 2 - effort * 1.5
+    # Slightly penalize projects that have been processed recently to spread work.
+    for project in re.findall(r"for the (\S+) project", text):
+        if project in recent:
+            score -= 1
+    return score
+
+
+def prioritize_ideas() -> list[str]:
+    """Re-order pending ideas by impact/effort heuristic, keeping comments at the top."""
+    if not IDEAS_FILE.exists():
+        return []
+
+    # Recent projects from the last few done lines to avoid clustering.
+    recent: set[str] = set()
+    if DONE_FILE.exists():
+        done_lines = [ln.strip() for ln in DONE_FILE.read_text().splitlines() if ln.strip()]
+        for ln in done_lines[-20:]:
+            m = re.search(r"For the (\S+) project", ln)
+            if m:
+                recent.add(m.group(1).lower())
+
+    lines = IDEAS_FILE.read_text().splitlines()
+    header = []
+    body = []
+    for ln in lines:
+        if not ln.strip() or ln.strip().startswith("#"):
+            header.append(ln)
+        else:
+            body.append(ln)
+    body.sort(key=lambda ln: score_idea(ln.lower(), recent), reverse=True)
+    return header + body
+
+
+def cmd_prioritize() -> None:
+    ordered = prioritize_ideas()
+    if not ordered:
+        print("No ideas to prioritize.")
+        return
+    IDEAS_FILE.write_text("\n".join(ordered) + ("\n" if ordered else ""))
+    print("Reordered ideas by estimated impact/effort:")
+    for i, ln in enumerate([l for l in ordered if l.strip() and not l.strip().startswith("#")][:5], 1):
+        print(f"  {i}. {ln}")
+    print("  ...")
+
+
+# ---------- idea auto-generation ----------
+
+AUTO_GENERATION_MIN = 3
+
+
+def generate_ideas_llm(projects: list[str], history: list[str], count: int = 5) -> list[str]:
+    """Ask an LLM for new ideas when the queue runs low. Falls back to suggestions if no key."""
+    try:
+        import anthropic
+    except ImportError:
+        return []
+    key = os.getenv("ANTHROPIC_API_KEY")
+    if not key:
+        return []
+
+    client = anthropic.Anthropic(api_key=key)
+    prompt = f"""\
+You are maintaining a backlog of small-to-medium improvement ideas for a collection of side projects.
+
+Active projects:
+{chr(10).join(f"- {p}" for p in projects)}
+
+Recently completed ideas (avoid duplicating these):
+{chr(10).join(f"- {h[:200]}" for h in history[-30:])}
+
+Suggest {count} new ideas. Format each exactly as:
+For the <project> project: [<tag>] < concise title > — < one-sentence description >
+
+Use one of these tags: [New capability], [UX], [Polish], [Dev ergo], [Robustness], [Performance], [Integration], [Docs].
+Only suggest projects from the list above. Keep each idea a single line."""
+    try:
+        resp = client.messages.create(
+            model="claude-3-5-sonnet-20241022",
+            max_tokens=1200,
+            messages=[{"role": "user", "content": prompt}],
+        )
+        text = next((b.text for b in resp.content if b.type == "text"), "")
+        lines = [ln.strip() for ln in text.splitlines() if ln.strip().startswith("For the ")]
+        return lines[:count]
+    except Exception as e:
+        log(f"LLM idea generation failed: {e}")
+        return []
+
+
+def auto_generate_ideas() -> list[str]:
+    """When the queue is low, generate new ideas via LLM or unused suggestions.
+
+    Returns the ideas that were appended (may be empty).
+    """
+    pending = pending_ideas()
+    if len(pending) >= AUTO_GENERATION_MIN:
+        return []
+
+    exclude = completed_ideas() | set(pending)
+    suggestions = [s for s in parse_suggestions() if s not in exclude]
+    generated = []
+
+    if len(suggestions) < AUTO_GENERATION_MIN:
+        # LLM fallback
+        projects = sorted({re.search(r"For the (\S+) project", s).group(1)
+                           for s in (suggestions + list(completed_ideas())) if re.search(r"For the (\S+) project", s)})
+        done = []
+        if DONE_FILE.exists():
+            done = [ln.strip() for ln in DONE_FILE.read_text().splitlines() if ln.strip()]
+        llm_ideas = generate_ideas_llm(projects, done, count=AUTO_GENERATION_MIN)
+        for idea in llm_ideas:
+            if idea not in exclude:
+                generated.append(idea)
+                exclude.add(idea)
+    else:
+        # Use unused suggestions as a cheaper, deterministic source.
+        for idea in suggestions[:AUTO_GENERATION_MIN]:
+            if idea not in exclude:
+                generated.append(idea)
+                exclude.add(idea)
+
+    if generated:
+        existing = IDEAS_FILE.read_text() if IDEAS_FILE.exists() else ""
+        if existing and not existing.endswith("\n"):
+            existing += "\n"
+        IDEAS_FILE.write_text(existing + "\n".join(generated) + "\n")
+        log(f"Auto-generated {len(generated)} idea(s): {generated[0][:80]}...")
+    return generated
+
+
+def cmd_generate() -> None:
+    generated = auto_generate_ideas()
+    if generated:
+        print("Generated ideas:")
+        for idea in generated:
+            print(f"  - {idea}")
+    else:
+        print("Queue has enough ideas; no generation needed.")
+
+
 def completed_ideas() -> set[str]:
     """Idea texts already finished (ok or gave up) per ideas_done.txt — never re-suggest these.
 
@@ -664,6 +871,11 @@ def process_provider(provider: Provider) -> bool:
     if backoff is not None:
         clear_backoff(provider.backoff_file)  # window has reset; resume normally
 
+    # Auto-generate ideas when the queue is low (separate from the near-reset refill).
+    auto_generated = auto_generate_ideas()
+    if auto_generated:
+        log(f"[{provider.name}] Auto-generated {len(auto_generated)} new idea(s) because the queue is low.")
+
     # Auto-refill: if the queue is idle but the refresh is near (and quota remains),
     # pull a random suggestion so the about-to-expire allotment isn't wasted.
     if (not pending_ideas()
@@ -742,6 +954,10 @@ def main() -> None:
         cmd_watch()
     elif cmd == "run-one":
         cmd_run_one(sys.argv[2] if len(sys.argv) > 2 else "claude")
+    elif cmd == "prioritize":
+        cmd_prioritize()
+    elif cmd == "generate":
+        cmd_generate()
     else:
         print(__doc__)
         sys.exit(2)

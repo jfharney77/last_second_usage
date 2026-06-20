@@ -3,6 +3,7 @@ runs/
 watch.log
 .limit_backoff
 .idea_retries.json
+.token_cache.json
 
 # Python
 __pycache__/
