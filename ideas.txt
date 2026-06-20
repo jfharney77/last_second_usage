@@ -4,16 +4,5 @@ For the context_window project: [UX] Inline file picker / drag-and-drop — Add 
 For the context_window project: [Dev ergo] "Copy message text" button — Add a one-click copy button in the drill-down panel to grab any message's raw text for pasting elsewhere.
 For the context_window project: [New capability] Message retry planner — Suggest cheaper rewrites of high-token messages.
 For the context_window project: [UX] Compare selected ranges — Select two spans of messages and compare them side by side.
-For the devin-session project: [New capability] Live audience Q&A overlay — Embed a real-time Q&A feed (via WebSocket) so audience members can submit questions during live presentations that appear as a side panel.
-For the devin-session project: [Polish] Slide timing analytics — Track how long presenters spend on each slide and surface a post-session heatmap so they can tighten slides that consistently run long.
-For the devin-session project: [UX] Slide jump palette — Add a searchable slide list so presenters can jump directly to a specific slide during live sessions.
-For the devin-session project: [New capability] Presenter timer overlay — Add an on-screen elapsed-time indicator with a warning state when a section runs long.
-For the devin_tutorials project: [New tutorial] Devin for test writing — Dedicated tutorial showing how to prompt Devin to write pytest/Vitest suites for existing code, including mocking and edge-case coverage.
-For the devin_tutorials project: [Polish] Progress tracker dashboard — Web UI showing which tutorials a learner has started/completed, with per-tutorial completion percentage based on checkpoint runs.
-For the devin_tutorials project: [Docs] Cross-tutorial skill map — A visual graph linking concepts across tutorials so learners understand how skills build.
-For the devin_tutorials project: [Integration] Starter snapshot downloads — Provide downloadable starter project snapshots for each tutorial so learners can reset to a known-good state.
-For the stock-agents project: [New capability] Sector comparison mode — Run the pipeline on multiple companies in the same sector and produce a ranked buy-timing table comparing them side-by-side.
-For the stock-agents project: [Robustness] Source credibility scoring — Have the analyst rate each piece of research evidence by source credibility and surface a data-quality warning when the report leans heavily on low-credibility sources.
-For the stock-agents project: [Integration] Email digest — Schedule a weekly email digest that re-runs the pipeline on a watchlist of tickers and mails a summary report.
-For the stock-agents project: [Polish] End-of-run stats line — Print total wall-clock duration and token usage per agent at the end of each run for quick cost/perf awareness.
+For the context_window project: [Polish] Dark mode theme — Add a dark theme for viewing late at night.
 

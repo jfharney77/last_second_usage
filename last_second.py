@@ -22,6 +22,8 @@ Commands:
                       prov = claude (default) or copilot.
     prioritize        Re-order ideas.txt by estimated impact/effort.
     generate          Generate ideas now if the queue is low (normally auto-runs during check).
+    pause               Pause the queue; check/watch skip processing until resumed.
+    resume              Resume the queue after a pause.
 
 Trigger conditions (env-overridable):
     THRESHOLD_MINUTES  default 45   - minutes left in the block to activate
@@ -79,6 +81,7 @@ BACKOFF_FILE = BASE_DIR / ".limit_backoff"  # persists "wait until window reset"
 COPILOT_BACKOFF_FILE = BASE_DIR / ".limit_backoff_copilot"  # same, for the Copilot provider
 RETRIES_FILE = BASE_DIR / ".idea_retries.json"  # per-idea timeout retry counts
 TOKEN_CACHE_FILE = BASE_DIR / ".token_cache.json"  # cached token limit + age
+PAUSE_FILE = BASE_DIR / ".paused"  # when present, check skips processing
 SUGGESTIONS_FILE = Path(os.getenv("SUGGESTIONS_FILE", str(BASE_DIR.parent / "IDEAS_SUGGESTIONS.md")))
 
 THRESHOLD_MINUTES = float(os.getenv("THRESHOLD_MINUTES", "45"))
@@ -274,6 +277,23 @@ def get_token_cache() -> dict:
         return data
     except (ValueError, OSError):
         return {}
+
+
+# ---------- Pause / resume queue ----------
+
+def is_paused() -> bool:
+    return PAUSE_FILE.exists()
+
+
+def cmd_pause() -> None:
+    PAUSE_FILE.write_text("paused")
+    print("Queue paused. `check` and `watch` will skip processing until `resume` is run.")
+
+
+def cmd_resume() -> None:
+    if PAUSE_FILE.exists():
+        PAUSE_FILE.unlink()
+    print("Queue resumed.")
 
 
 # ---------- Copilot usage window ----------
@@ -845,12 +865,17 @@ def cmd_status() -> None:
     print(f"Pending ideas    : {len(ideas)} (shared queue)")
     for idea in ideas[:5]:
         print(f"  - {idea}")
+    print(f"Queue state      : {_c('PAUSED', '33', '1') if is_paused() else _c('active', '2')}")
 
 
 def process_provider(provider: Provider) -> bool:
     """One trigger evaluation for a single provider. Processes ideas from the
     shared queue while that provider's conditions hold. Generalized from the
     original Claude-only check; the Claude path is unchanged when run alone."""
+    if is_paused():
+        log(f"[{provider.name}] Queue is paused; skipping processing.")
+        return False
+
     minutes_left, percent, active = provider.get_window()
     if active is None:
         log(f"[{provider.name}] No active window; nothing to do.")
@@ -954,6 +979,10 @@ def main() -> None:
         cmd_watch()
     elif cmd == "run-one":
         cmd_run_one(sys.argv[2] if len(sys.argv) > 2 else "claude")
+    elif cmd == "pause":
+        cmd_pause()
+    elif cmd == "resume":
+        cmd_resume()
     elif cmd == "prioritize":
         cmd_prioritize()
     elif cmd == "generate":

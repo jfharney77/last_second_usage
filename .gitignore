@@ -4,6 +4,7 @@ watch.log
 .limit_backoff
 .idea_retries.json
 .token_cache.json
+.paused
 
 # Python
 __pycache__/
