@@ -1,4 +1,47 @@
-For the stock-agents project: [Polish] Earnings event badges — Surface upcoming earnings dates or event markers directly in the report header.
 # One idea per line. Lines starting with # are ignored.
 # The top idea is processed first and moved to ideas_done.txt when run.
+For the context_window project: [UX] Inline file picker / drag-and-drop — Add a drag-and-drop zone so users can drop a state.json directly instead of typing absolute paths.
+For the context_window project: [Dev ergo] "Copy message text" button — Add a one-click copy button in the drill-down panel to grab any message's raw text for pasting elsewhere.
+For the context_window project: [New capability] Message retry planner — Suggest cheaper rewrites of high-token messages.
+For the context_window project: [UX] Compare selected ranges — Select two spans of messages and compare them side by side.
+For the devin-session project: [New capability] Live audience Q&A overlay — Embed a real-time Q&A feed (via WebSocket) so audience members can submit questions during live presentations that appear as a side panel.
+For the devin-session project: [Polish] Slide timing analytics — Track how long presenters spend on each slide and surface a post-session heatmap so they can tighten slides that consistently run long.
+For the devin-session project: [UX] Slide jump palette — Add a searchable slide list so presenters can jump directly to a specific slide during live sessions.
+For the devin-session project: [New capability] Presenter timer overlay — Add an on-screen elapsed-time indicator with a warning state when a section runs long.
+For the devin_tutorials project: [New tutorial] Devin for test writing — Dedicated tutorial showing how to prompt Devin to write pytest/Vitest suites for existing code, including mocking and edge-case coverage.
+For the devin_tutorials project: [Polish] Progress tracker dashboard — Web UI showing which tutorials a learner has started/completed, with per-tutorial completion percentage based on checkpoint runs.
+For the devin_tutorials project: [Docs] Cross-tutorial skill map — A visual graph linking concepts across tutorials so learners understand how skills build.
+For the devin_tutorials project: [Integration] Starter snapshot downloads — Provide downloadable starter project snapshots for each tutorial so learners can reset to a known-good state.
+For the last_second_usage project: [New capability] Smart idea prioritization — AI-suggested ordering of ideas by impact/effort.
+For the last_second_usage project: [New capability] Idea auto-generation — When ideas.txt runs low (< 3 remaining), call an LLM to auto-suggest 5 new ideas based on the current project list and ideas_done.txt history.
+For the last_second_usage project: [Polish] Run diff viewer — In the web dashboard, show a git-style diff of files changed by each completed run so it's easy to see exactly what each idea produced.
+For the last_second_usage project: [Performance] Token cache inspector — Display the current cached token-limit value and cache age so users can see when the expensive ccusage scan last ran.
+For the mockups project: [UX] Live mockup browser sync — Open multiple mockups and sync scroll position.
+For the mockups project: [New capability] Interactive hotspot annotations — Let reviewers click regions of a mockup and leave notes anchored to that area.
+For the mockups project: [UX] Grid overlay toggle — Add an on-page grid overlay to help check spacing and alignment.
+For the mockups project: [Integration] Accessibility lint summary — Render a quick report of contrast, heading order, and aria issues for each mockup.
+For the projects_landing project: [New capability] Project activity feed — Live feed showing recent file changes across all projects so you can see which project is actively being worked on.
+For the projects_landing project: [Integration] README auto-generation — Button that feeds a project's file tree and package manifests to an LLM and drafts a README.md for projects that are missing one.
+For the projects_landing project: [UX] Favorites/pinned projects — Let users pin the projects they care about most and keep them at the top of the dashboard.
+For the projects_landing project: [Polish] Relative last-modified timestamps on cards — Show "edited 2 days ago" on each project card so stale vs. active projects are obvious at a glance.
+For the sim_digrading project: [New capability] Interactive failure injection UI — Web UI to select which agents get which failures.
+For the sim_digrading project: [New capability] Adversarial pair generation — Auto-generate a "clean" and "degraded" run pair for every task, then diff the outputs to produce a built-in contrast dataset.
+For the sim_digrading project: [UX] Failure playback timeline — Interactive timeline showing exactly when each failure was injected across the agent chain, with token-level context window view at each injection point.
+For the sim_digrading project: [New capability] Cross-run benchmark dashboard — Aggregate multiple runs into a benchmark view comparing failure modes, output lengths, and completion quality.
+For the slides2video project: [Polish] Waveform / audio preview panel — After TTS finishes, show a per-slide mini waveform and playback button so users can audition individual slides before committing to the full video render.
+For the slides2video project: [Integration] SSML editor — Let users edit narration as SSML for pauses, emphasis, and pronunciation control.
+For the slides2video project: [Polish] Audio normalization pass — Normalize loudness across all slide audio tracks before muxing the final MP4.
+For the slides2video project: [New capability] Slide notes extraction — Read the speaker notes field from each PPTX slide and optionally use them as the narration source instead of AI-generated text.
+For the stock-agents project: [New capability] Sector comparison mode — Run the pipeline on multiple companies in the same sector and produce a ranked buy-timing table comparing them side-by-side.
+For the stock-agents project: [Robustness] Source credibility scoring — Have the analyst rate each piece of research evidence by source credibility and surface a data-quality warning when the report leans heavily on low-credibility sources.
+For the stock-agents project: [Integration] Email digest — Schedule a weekly email digest that re-runs the pipeline on a watchlist of tickers and mails a summary report.
+For the stock-agents project: [Polish] End-of-run stats line — Print total wall-clock duration and token usage per agent at the end of each run for quick cost/perf awareness.
+For the triptris project: [New capability] Outfit preview — After the optimizer produces a packing list, render a simple grid of outfit combinations so the user can visually confirm the plan covers all planned activities.
+For the triptris project: [Robustness] Vision confidence threshold UI — Show Claude's per-item confidence score alongside each detected item; items below a configurable threshold are pre-flagged in amber for manual review.
+For the triptris project: [UX] Trip checklist mode — Add a day-by-day trip checklist so users can pack, buy, and verify items against a timeline.
+For the triptris project: [Performance] Cached inventory reuse — Cache closet/suitcase analysis results so iterative planning changes don't require re-scanning images.
+For the tutorials project: [New capability] Live code review integration — After each tutorial step, learner submits their code and an LLM reviews it against a rubric, highlighting specific lines that diverge from the intended pattern.
+For the tutorials project: [New tutorial] Tutorial 9: Deploying to the cloud — Walk through deploying a finished tutorial app to Railway/Render for free, covering environment variables, persistent storage, and custom domains.
+For the tutorials project: [Polish] Tutorial comparison table — Side-by-side table of all tutorials showing lines of code, number of endpoints, dependencies, and AI difficulty rating.
+For the tutorials project: [Robustness] Pin dependency versions — Pin versions in each requirements.txt and package.json so a fresh install years later still resolves to working versions.
 
