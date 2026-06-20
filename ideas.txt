@@ -2,6 +2,3 @@ For the stock-agents project: [Polish] Earnings event badges — Surface upcomin
 # One idea per line. Lines starting with # are ignored.
 # The top idea is processed first and moved to ideas_done.txt when run.
 
-For the slides2video project: [New capability] Multi-voice cast — Let the user assign a different TTS voice (engine + accent/gender) to individual slides, so an interview-style deck can alternate between a "host" voice and a "guest" voice without any post-processing.
-For the slides2video project: [UX] Narration A/B comparison — Store the previous narration text for each slide before an edit and add a toggle in the speaker view card ("Show original / Show edited") so the user can compare the AI-generated script against their manual revision before committing to a rebuild.
-For the slides2video project: [Integration] Miro board import — Accept a Miro board export (PNG grid or PDF) as an alternative input alongside .pptx, converting each Miro frame into a slide image so visual-planning boards can become narrated videos without first being re-built in PowerPoint.
