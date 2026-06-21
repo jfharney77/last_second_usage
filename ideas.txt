@@ -1,6 +1,6 @@
+For the context_window project: [UX] Inline file picker / drag-and-drop — Add a drag-and-drop zone so users can drop a state.json directly instead of typing absolute paths.
 # One idea per line. Lines starting with # are ignored.
 # The top idea is processed first and moved to ideas_done.txt when run.
-For the context_window project: [UX] Inline file picker / drag-and-drop — Add a drag-and-drop zone so users can drop a state.json directly instead of typing absolute paths.
 For the context_window project: [Dev ergo] "Copy message text" button — Add a one-click copy button in the drill-down panel to grab any message's raw text for pasting elsewhere.
 For the context_window project: [New capability] Message retry planner — Suggest cheaper rewrites of high-token messages.
 For the context_window project: [UX] Compare selected ranges — Select two spans of messages and compare them side by side.
