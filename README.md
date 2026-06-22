@@ -37,6 +37,99 @@ python3 last_second.py stats             # historical run analytics (success rat
 python3 last_second.py archive <query>   # search historical runs by project, slug, date (see below)
 ```
 
+## Command cookbook
+
+Compact recipes for the most common `run` and `check` workflows.
+
+### Safely drain quota before a reset
+
+```bash
+# See if a check would fire right now — no runs, no side-effects:
+python3 last_second.py plan
+
+# Fire once; exit 0 if ideas ran, 1 if nothing triggered:
+python3 last_second.py check
+
+# Keep it running in a terminal (polls every 60 s):
+python3 last_second.py watch
+```
+
+### Tune the trigger window
+
+```bash
+# Activate when 30 min remain (default 45) and usage is under 90%:
+THRESHOLD_MINUTES=30 MAX_USAGE_PERCENT=90 python3 last_second.py check
+
+# Fire earlier (60 min) to leave headroom for slow ideas:
+THRESHOLD_MINUTES=60 python3 last_second.py watch
+```
+
+### Force-run ideas for testing
+
+```bash
+# Run the next queued idea immediately, ignoring thresholds:
+python3 last_second.py run-one
+
+# Same but on the Copilot provider:
+python3 last_second.py run-one copilot
+
+# Run with full permissions (ideas execute shell commands without prompts):
+CLAUDE_FLAGS="--dangerously-skip-permissions" python3 last_second.py run-one
+```
+
+### Validate and inspect the queue
+
+```bash
+# Pre-check every pending idea — report errors/warnings, run nothing:
+python3 last_second.py validate
+
+# See the queue with impact/effort scores and estimated run order:
+python3 last_second.py plan
+
+# Check which ideas are in retry backoff (skipped this check):
+python3 last_second.py status
+```
+
+### Integrate with cron or shell scripts
+
+```bash
+# Cron: check every 5 minutes, append to log:
+*/5 * * * * cd /home/john/fable5/last_second_usage && python3 last_second.py check >> watch.log 2>&1
+
+# Only notify when something actually ran (exit code 0):
+python3 last_second.py check && notify-send "last_second_usage: ideas ran"
+
+# Chain two projects — second only fires if first ran ideas:
+python3 last_second.py check && (cd ../other_project && python3 last_second.py check)
+```
+
+### Two providers (Claude + Copilot)
+
+```bash
+# Enable Copilot monitoring alongside Claude:
+export COPILOT_ENABLED=1
+echo '{"used":270,"limit":300,"reset_at":"2026-07-01T00:00:00Z"}' > .copilot_usage.json
+
+# Check both providers at once:
+python3 last_second.py check
+
+# Or watch both:
+python3 last_second.py watch
+
+# If Copilot looks misconfigured, run the setup doctor:
+COPILOT_ENABLED=1 python3 last_second.py copilot-usage
+```
+
+### Run multiple ideas in parallel
+
+```bash
+# Run up to 3 ideas concurrently when the window is near reset:
+MAX_PARALLEL_IDEAS=3 python3 last_second.py check
+
+# Preview what a parallel check would schedule (dry-run):
+MAX_PARALLEL_IDEAS=3 python3 last_second.py plan
+```
+
 ## Run archive search
 
 Every finished run is logged to `ideas_done.txt` and its outputs land in a

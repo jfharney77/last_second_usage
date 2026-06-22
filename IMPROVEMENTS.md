@@ -1458,3 +1458,22 @@ python3 webapp/app.py   # http://localhost:8400
   alongside `artifacts.zip` via the bundler would make them portable.
 - **Character limit UI hint**: the 4000-char server limit is enforced silently;
   a client-side counter would make it visible before hitting the API.
+
+## [Docs] Command cookbook — compact examples for `run` and `check` workflows
+
+Added a **"Command cookbook"** section to `README.md` between the Usage command
+list and the existing "Run archive search" section. It contains eight compact,
+scenario-labelled recipe blocks:
+
+| Recipe | Covers |
+|---|---|
+| Safely drain quota before a reset | `plan` dry-run, `check`, `watch` |
+| Tune the trigger window | `THRESHOLD_MINUTES` / `MAX_USAGE_PERCENT` overrides |
+| Force-run ideas for testing | `run-one`, `run-one copilot`, `--dangerously-skip-permissions` |
+| Validate and inspect the queue | `validate`, `plan`, `status` |
+| Integrate with cron or shell scripts | cron entry, exit-code branching, chaining projects |
+| Two providers (Claude + Copilot) | `COPILOT_ENABLED`, `check`, `watch`, `copilot-usage` |
+| Run multiple ideas in parallel | `MAX_PARALLEL_IDEAS` with `check` and `plan` |
+
+Each recipe is 3–5 lines of shell; comments explain the what, not the how.
+No code changes — purely documentation.
