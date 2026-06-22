@@ -2136,7 +2136,7 @@ def main() -> None:
     if cmd == "status":
         cmd_status()
     elif cmd == "check":
-        cmd_check()
+        sys.exit(0 if cmd_check() else 1)
     elif cmd == "watch":
         cmd_watch()
     elif cmd == "run-one":

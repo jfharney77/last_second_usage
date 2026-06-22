@@ -705,3 +705,35 @@ helpers.)
   "search inside README" idea) would let you find runs by what they produced.
 - **Web dashboard surface**: the search is CLI-only; exposing it via a
   `/api/archive` endpoint in `webapp/app.py` is a natural follow-up.
+
+## [Dev ergo] Meaningful exit code on `check`
+
+`check` now exits **0** when at least one idea fired during the evaluation,
+and **1** when no idea ran (conditions not met, queue empty, paused, or all
+providers blocked). This lets cron jobs and shell scripts branch on the result:
+
+```bash
+# Run and take action only if something actually fired
+python3 last_second.py check && notify-send "Ideas ran!"
+
+# Cron: mail the log only on active runs  
+0 * * * * python3 last_second.py check && mail -s "ideas ran" me@example.com < /dev/null
+```
+
+### What changed
+
+**`last_second.py`** — one-line change in `main()`:
+
+```python
+# before
+elif cmd == "check":
+    cmd_check()
+
+# after
+elif cmd == "check":
+    sys.exit(0 if cmd_check() else 1)
+```
+
+`cmd_check()` already returned a `bool` (`did_work`) — the exit code just
+surfaces that value to the shell. No other behavior changes; `watch` mode calls
+`cmd_check()` directly and is unaffected.
