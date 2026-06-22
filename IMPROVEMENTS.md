@@ -1477,3 +1477,19 @@ scenario-labelled recipe blocks:
 
 Each recipe is 3–5 lines of shell; comments explain the what, not the how.
 No code changes — purely documentation.
+
+## `ideas.txt` line count badge in status output
+
+`cmd_status` now displays a colored badge showing how many actionable ideas remain in
+`ideas.txt` (excluding comment and blank lines) alongside a small depth bar.
+
+### What changed
+
+**`last_second.py`** — `cmd_status` (line ~2210):
+
+- Replaced the plain `"N queued"` count with a `[N]` badge rendered via `_c()` and a
+  12-character `_bar()` depth gauge (full = 10 ideas), both using the same three-tier
+  color coding (`"32"` green ≥3, `"33"` amber 1–2, `"31"` red = 0) so operators can
+  read queue health at a glance without counting rows.
+- `pending_ideas()` (the existing helper that already strips comments/blanks) is the
+  sole source of truth — no new parsing logic.

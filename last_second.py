@@ -2207,8 +2207,11 @@ def cmd_status() -> None:
         _status_for(provider)
         print()
     ideas = pending_ideas()
-    idea_count_str = _c(str(len(ideas)), "32" if ideas else "33")
-    print(f"  Pending ideas  : {idea_count_str} queued")
+    count = len(ideas)
+    badge_code = "32" if count >= 3 else ("33" if count >= 1 else "31")
+    badge = _c(f"[{count}]", badge_code, "1")
+    queue_bar = _bar(min(count, 10), 10, fill_code=badge_code)
+    print(f"  Pending ideas  : {badge} {queue_bar}")
     for idea in ideas[:5]:
         print("    " + _c("·", "2") + " " + idea)
     if len(ideas) > 5:

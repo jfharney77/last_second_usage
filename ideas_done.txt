@@ -367,3 +367,6 @@
 2026-06-22 11:13 [ok] For the stock-agents project: [Performance] Cached watchlist refresh — Cache watchlist metadata so repeated runs don’t re-fetch unchanged company context. -> masterloop (opus)
 2026-06-22 11:13 [ok] For the last_second_usage project: [Polish] Run notes panel — Attach short operator notes to a completed run for later review. -> masterloop (sonnet)
 2026-06-22 11:13 [ok] For the sim_digrading project: [Integration] HuggingFace datasets export — Export batch run results (injected mode, agent outputs, ground truth) as a HuggingFace dataset for public benchmarking. -> masterloop (opus)
+2026-06-22 11:14 [ok] For the last_second_usage project: [Docs] Command cookbook — Add a compact examples section for common `run` and `check` workflows. -> masterloop (sonnet)
+2026-06-22 11:15 [ok] For the projects_landing project: [Polish] Dependency graph visualization — Show which projects import others. -> masterloop (sonnet)
+2026-06-22 11:16 [ok] For the stock-agents project: [Robustness] Missing-input guardrails — Add clearer error messaging when ticker symbols or provider config are missing before the pipeline starts. -> masterloop (opus)
