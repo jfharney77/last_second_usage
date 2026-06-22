@@ -28,6 +28,7 @@ python3 last_second.py check             # evaluate once; run ideas if triggered
 python3 last_second.py watch             # poll every 60s (leave running in a terminal)
 python3 last_second.py run-one           # force-run the next idea on Claude now (testing)
 python3 last_second.py run-one copilot   # force-run the next idea on Copilot now
+python3 last_second.py copilot-usage     # validate/explain the Copilot usage source (setup doctor)
 python3 last_second.py notify-test       # send a test webhook/Slack notification
 ```
 
@@ -91,6 +92,18 @@ CLI (`COPILOT_BIN`, default `copilot`) and their transcript is saved to
 
 Point `COPILOT_USAGE_CMD` at whatever exposes your real numbers, e.g. a
 `gh api` wrapper that prints the JSON above; the tool just consumes its stdout.
+A ready-to-copy template lives in [`.copilot_usage.example.json`](.copilot_usage.example.json).
+
+Because `status` collapses every "no window" cause to a single line, use the
+**`copilot-usage`** doctor to validate setup. It reports which source is in use,
+what it parsed (reset time, usage %, trigger decision), and prints actionable
+notes — distinguishing "not configured" from "command failed", "bad JSON", or
+"no reset time". It exits non-zero when the source is unusable, so a setup
+script can gate on it:
+
+```bash
+COPILOT_ENABLED=1 python3 last_second.py copilot-usage
+```
 
 ## Web dashboard
 

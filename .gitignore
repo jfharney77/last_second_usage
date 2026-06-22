@@ -2,9 +2,13 @@
 runs/
 watch.log
 .limit_backoff
+.limit_backoff_copilot
 .idea_retries.json
 .token_cache.json
 .paused
+
+# Local Copilot usage doc (the .example.json is committed as a template)
+.copilot_usage.json
 
 # Python
 __pycache__/

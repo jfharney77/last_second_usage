@@ -345,3 +345,48 @@ the terminal immediately reveals what state each provider is in.
 
 All coloring is auto-suppressed when stdout is not a TTY or `NO_COLOR` is set,
 preserving the existing plain-text behavior for piped/cron use.
+
+## Copilot usage-source doctor (`copilot-usage`)
+
+The Copilot provider already existed end-to-end (window reading, status, plan,
+run-one, webapp). The remaining gap was **setup debuggability**: because every
+"absent window" cause — Copilot disabled, no source configured, a failing
+command, an unreadable file, malformed JSON, or a document with no reset time —
+all collapse to the same `status` line ("No active usage window"), a
+misconfigured source looked identical to a correctly-idle one. There was no way
+to validate a `COPILOT_USAGE_CMD` / `COPILOT_USAGE_FILE` setup short of waiting
+for a real check and reading the log.
+
+### What changed
+
+**`last_second.py`**
+
+- `copilot_diagnostics()` — new pure-inspection helper that returns a structured
+  report (`enabled`, `source`, `source_detail`, `raw`, `minutes_left`,
+  `percent`, `reset_at`, `would_trigger`, `ok`, `notes`). It reuses the existing
+  `_fetch_copilot_usage` / `parse_copilot_usage` (no logic duplication) and
+  classifies *why* a window is absent, computing the trigger decision exactly
+  the way `process_provider` / `_status_for` do (`minutes_left <= threshold`
+  and, when the allotment is sized, `percent < cap`). Runs nothing and mutates
+  no state.
+- `cmd_copilot_usage()` + new `copilot-usage` subcommand — renders the report
+  with the project's existing color helpers (source, parsed reset/usage/trigger,
+  actionable notes). **Exits non-zero** when the source is unusable so a setup
+  script can gate on it, and prints an example usage JSON to copy.
+- Module docstring help text lists the new command.
+
+**Sample + ignores**
+
+- Added `.copilot_usage.example.json`, a committed template of the minimal
+  usage shape, referenced by both the doctor output and the README.
+- `.gitignore` now ignores the live `.copilot_usage.json` and the
+  `.limit_backoff_copilot` state file (the `.example.json` stays committed).
+
+**Tests** — 7 new cases in `test_last_second.py` covering no-source, malformed
+JSON, missing reset time, the happy path (`would_trigger` True), cap-blocks-
+trigger, percent-unknown (cap disabled, time-only trigger), and an explained
+`COPILOT_USAGE_CMD` failure. Existing behavior is untouched.
+
+> Note: this environment's permission policy blocked running Python/pytest, so
+> the new tests were written to the existing fixtures/conventions but not
+> executed here — run `python -m pytest -q` to confirm.

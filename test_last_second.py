@@ -270,6 +270,76 @@ def test_copilot_provider_opt_in(monkeypatch):
     assert [p.name for p in ls.providers()] == ["claude", "copilot"]
 
 
+# ---------- copilot setup diagnostics (`copilot-usage`) ----------
+#
+# The diagnostics must distinguish the several ways a window reads as "absent"
+# so a misconfigured source is debuggable instead of silently idle.
+
+def test_copilot_diag_no_source(copilot_file):
+    # File absent, no command -> not ok, source "none", actionable note.
+    d = ls.copilot_diagnostics()
+    assert d["ok"] is False
+    assert d["source"] == "none"
+    assert any("usage source" in n for n in d["notes"])
+
+
+def test_copilot_diag_malformed_json(copilot_file):
+    copilot_file.write_text("{ not json")
+    d = ls.copilot_diagnostics()
+    assert d["ok"] is False
+    assert d["source"] == "file"
+    assert d["raw"] is None
+
+
+def test_copilot_diag_missing_reset(copilot_file):
+    copilot_file.write_text(json.dumps({"used": 10, "limit": 100}))
+    d = ls.copilot_diagnostics()
+    assert d["ok"] is False
+    assert d["raw"] is not None  # the doc was read, it just lacks a reset time
+    assert any("reset time" in n for n in d["notes"])
+
+
+def test_copilot_diag_ok_would_trigger(copilot_file, monkeypatch):
+    monkeypatch.setattr(ls, "COPILOT_THRESHOLD_MINUTES", 60.0)
+    monkeypatch.setattr(ls, "COPILOT_MAX_USAGE_PERCENT", 95.0)
+    copilot_file.write_text(json.dumps({"used": 100, "limit": 300, "reset_at": _iso_in(30)}))
+    d = ls.copilot_diagnostics()
+    assert d["ok"] is True
+    assert d["percent"] == pytest.approx(100 / 300 * 100)
+    assert d["would_trigger"] is True
+
+
+def test_copilot_diag_cap_blocks_trigger(copilot_file, monkeypatch):
+    # In the trigger window but over the usage cap -> would NOT fire, with a note.
+    monkeypatch.setattr(ls, "COPILOT_THRESHOLD_MINUTES", 60.0)
+    monkeypatch.setattr(ls, "COPILOT_MAX_USAGE_PERCENT", 90.0)
+    copilot_file.write_text(json.dumps({"percent": 96, "reset_at": _iso_in(20)}))
+    d = ls.copilot_diagnostics()
+    assert d["ok"] is True
+    assert d["would_trigger"] is False
+    assert any("cap" in n for n in d["notes"])
+
+
+def test_copilot_diag_percent_unknown_triggers_on_time(copilot_file, monkeypatch):
+    # No usage numbers: cap disabled, so the reset time alone decides.
+    monkeypatch.setattr(ls, "COPILOT_THRESHOLD_MINUTES", 60.0)
+    copilot_file.write_text(json.dumps({"reset_at": _iso_in(30)}))
+    d = ls.copilot_diagnostics()
+    assert d["ok"] is True
+    assert d["percent"] is None
+    assert d["would_trigger"] is True
+
+
+def test_copilot_diag_cmd_failure_explained(monkeypatch):
+    monkeypatch.setattr(ls, "COPILOT_USAGE_CMD", "doesnt-matter")
+    monkeypatch.setattr(ls.subprocess, "run",
+                        lambda *a, **k: _proc(stdout="", returncode=1))
+    d = ls.copilot_diagnostics()
+    assert d["ok"] is False
+    assert d["source"] == "cmd"
+    assert any("COPILOT_USAGE_CMD" in n for n in d["notes"])
+
+
 # ---------- per-provider backoff isolation ----------
 
 def test_provider_backoff_files_are_isolated(tmp_path, monkeypatch):

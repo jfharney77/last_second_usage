@@ -27,6 +27,7 @@ Commands:
     pause               Pause the queue; check/watch skip processing until resumed.
     resume              Resume the queue after a pause.
     notify-test         Send a test webhook/Slack notification (verify WEBHOOK_URL).
+    copilot-usage       Validate/explain the Copilot usage source (setup doctor).
 
 Trigger conditions (env-overridable):
     THRESHOLD_MINUTES  default 45   - minutes left in the block to activate
@@ -485,6 +486,95 @@ def get_copilot_window():
     meta = dict(data)
     meta["reset_at"] = reset_at.isoformat()
     return minutes_left, percent, meta
+
+
+# Shape printed by `copilot-usage` to help operators stand up a source file.
+COPILOT_USAGE_SAMPLE = {
+    "reset_at": "2026-07-01T00:00:00Z",
+    "used": 120,
+    "limit": 300,
+}
+
+
+def copilot_diagnostics() -> dict:
+    """Inspect the configured Copilot usage source and explain what monitoring
+    would do with it — without running an idea or spending anything.
+
+    Returns a structured report so both `cmd_copilot_usage` and the tests can
+    reason about setup health. The point is to distinguish the several ways a
+    Copilot window can read as "absent": disabled, no source configured, a
+    failing/empty command, unreadable file, malformed JSON, or a document with
+    no usable reset time. `status` collapses all of these to one line; this does
+    not.
+    """
+    report = {
+        "enabled": COPILOT_ENABLED,
+        "source": "none",
+        "source_detail": None,
+        "raw": None,
+        "minutes_left": None,
+        "percent": None,
+        "reset_at": None,
+        "would_trigger": False,
+        "ok": False,
+        "notes": [],
+    }
+    notes = report["notes"]
+
+    if not COPILOT_ENABLED:
+        notes.append("COPILOT_ENABLED is off; Copilot is not monitored. Set COPILOT_ENABLED=1 to enable.")
+
+    if COPILOT_USAGE_CMD:
+        report["source"] = "cmd"
+        report["source_detail"] = COPILOT_USAGE_CMD
+    elif COPILOT_USAGE_FILE.exists():
+        report["source"] = "file"
+        report["source_detail"] = str(COPILOT_USAGE_FILE)
+    else:
+        report["source"] = "none"
+        report["source_detail"] = str(COPILOT_USAGE_FILE)
+        notes.append(
+            f"No usage source: set COPILOT_USAGE_CMD (a shell command printing usage JSON, "
+            f"e.g. a `gh api` wrapper) or create {COPILOT_USAGE_FILE}.")
+        return report
+
+    data = _fetch_copilot_usage()
+    if data is None:
+        if report["source"] == "cmd":
+            notes.append("COPILOT_USAGE_CMD produced no usable JSON (command failed, exited "
+                         "non-zero, or printed non-JSON). See the log line above for the cause.")
+        else:
+            notes.append(f"{COPILOT_USAGE_FILE} could not be read as a JSON object.")
+        return report
+    report["raw"] = data
+
+    parsed = parse_copilot_usage(data)
+    if parsed is None:
+        notes.append("Usage document has no usable reset time. Provide one of "
+                     "reset_at / resetAt / reset / quota_reset_date as an ISO-8601 timestamp.")
+        return report
+
+    percent, reset_at = parsed
+    minutes_left = (reset_at - dt.datetime.now(dt.timezone.utc)).total_seconds() / 60
+    report["reset_at"] = reset_at.isoformat()
+    report["minutes_left"] = minutes_left
+    report["percent"] = percent
+    report["ok"] = True
+
+    thr = COPILOT_THRESHOLD_MINUTES
+    cap = COPILOT_MAX_USAGE_PERCENT
+    if percent is None:
+        notes.append("Allotment size unknown (no percent and no used/limit pair); the usage cap "
+                     "is disabled, so triggering depends only on the reset time.")
+        report["would_trigger"] = minutes_left <= thr
+    else:
+        report["would_trigger"] = minutes_left <= thr and percent < cap
+        if minutes_left <= thr and percent >= cap:
+            notes.append(f"Within the trigger window but usage {percent:.1f}% >= {cap:g}% cap; "
+                         "monitoring would hold off to avoid overspending.")
+    if minutes_left < 0:
+        notes.append("Reset time is in the past; refresh the usage source so the window is current.")
+    return report
 
 
 # ---------- limit backoff ----------
@@ -1035,6 +1125,58 @@ def cmd_status() -> None:
     print(f"  Queue          : {queue_state}")
 
 
+def cmd_copilot_usage() -> None:
+    """Validate and explain the Copilot usage source (a setup 'doctor').
+
+    `status` shows one Copilot line; when it reads "No active usage window" you
+    cannot tell a correctly-idle window from a broken source. This command
+    reports which source is used, what it parsed, the trigger decision, and
+    actionable notes — and exits non-zero when the source is unusable so it can
+    gate a setup script.
+    """
+    d = copilot_diagnostics()
+    print(_c("Copilot usage source check", "1"))
+    print(_c("─" * 44, "2"))
+
+    enabled = _c("on", "32") if d["enabled"] else _c("off", "33")
+    print(f"  Monitoring : {enabled} (COPILOT_ENABLED)")
+    src = d["source"]
+    src_str = _c("none configured", "31") if src == "none" else _c(src, "36")
+    print(f"  Source     : {src_str}")
+    if src == "cmd":
+        print("    command: " + _c(d["source_detail"], "2"))
+    elif src == "file":
+        print("    file: " + _c(d["source_detail"], "2"))
+    elif d["source_detail"]:
+        print("    would look for file: " + _c(d["source_detail"], "2"))
+
+    if d["ok"]:
+        thr = COPILOT_THRESHOLD_MINUTES
+        print(f"  Resets in  : {_min_color(d['minutes_left'], thr)} min  "
+              f"(trigger ≤ {_c(f'{thr:g}', '33')} min)")
+        print(f"  Reset at   : {_c(str(d['reset_at']), '2')}")
+        if d["percent"] is None:
+            print(f"  Usage      : {_c('unknown', '2')} (allotment not sized; cap disabled)")
+        else:
+            print(f"  Usage      : {_pct_color(d['percent'])} of allotment "
+                  f"(cap < {_c(f'{COPILOT_MAX_USAGE_PERCENT:g}%', '33')})")
+        if d["would_trigger"]:
+            print("  Trigger    : " + _c("● would fire now", "32", "1"))
+        else:
+            print("  Trigger    : " + _c("○ idle", "2"))
+
+    for note in d["notes"]:
+        print("  " + _c("! ", "33") + note)
+
+    if not d["ok"]:
+        sample = json.dumps(COPILOT_USAGE_SAMPLE, indent=2)
+        print()
+        print(_c("  Example usage JSON:", "2"))
+        for line in sample.splitlines():
+            print("    " + _c(line, "2"))
+        sys.exit(1)
+
+
 def process_provider(provider: Provider) -> bool:
     """One trigger evaluation for a single provider. Processes ideas from the
     shared queue while that provider's conditions hold. Generalized from the
@@ -1352,6 +1494,8 @@ def main() -> None:
         cmd_plan()
     elif cmd == "notify-test":
         cmd_notify_test()
+    elif cmd == "copilot-usage":
+        cmd_copilot_usage()
     else:
         print(__doc__)
         sys.exit(2)
