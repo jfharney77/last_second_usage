@@ -320,3 +320,4 @@
 2026-06-22 10:09 [ok] For the last_second_usage project: [UX] Idea ranking panel — Show a sortable list of queued ideas by estimated effort, token burn, or expected impact. -> masterloop (sonnet)
 2026-06-22 10:14 [ok] For the last_second_usage project: [Integration] Run archive search — Add a searchable archive over historical runs keyed by project, idea slug, and date. -> masterloop (opus)
 2026-06-22 10:16 [ok] For the last_second_usage project: [Dev ergo] Meaningful exit code on `check` — Have `check` exit non-zero/zero based on whether an idea actually fired, so cron/scripts can branch on the result. -> masterloop (sonnet)
+2026-06-22 10:20 [ok] For the last_second_usage project: [Polish] Desktop notification when a run fires — Fire a `notify-send` (or equivalent) toast when the last-second trigger actually runs an idea, so you notice without watching the terminal. -> masterloop (sonnet)

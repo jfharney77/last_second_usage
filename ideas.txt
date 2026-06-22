@@ -1,7 +1,6 @@
 # One idea per line. Lines starting with # are ignored.
 # The top idea is processed first and moved to ideas_done.txt when run.
 
-For the last_second_usage project: [Polish] Desktop notification when a run fires — Fire a `notify-send` (or equivalent) toast when the last-second trigger actually runs an idea, so you notice without watching the terminal.
 For the last_second_usage project: [Docs] Single env-var reference table in the README — Consolidate every supported env var (`TOKEN_LIMIT`, `CHECK_INTERVAL`, `THRESHOLD_MINUTES`, etc.) into one table with defaults and meanings.
 For the last_second_usage project: [UX] Pause/resume queue — Temporarily pause idea execution without clearing queue.
 For the last_second_usage project: [Integration] Metrics export to Datadog — Send token and idea metrics to monitoring service.

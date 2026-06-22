@@ -222,6 +222,7 @@ Add ideas by appending lines to `ideas.txt` (top idea runs first). Each run:
 | `THRESHOLD_MINUTES` | `45` | Activate when ≤ this many minutes remain |
 | `MAX_USAGE_PERCENT` | `95` | Don't spend if usage is already ≥ this (skipped if allotment can't be sized; set `TOKEN_LIMIT` to enforce) |
 | `TOKEN_LIMIT` | `auto` | Block allotment; `auto` = largest past block |
+| `AUTO_LIMIT_TTL` | `600` | Seconds to reuse the cached auto TOKEN_LIMIT before rescanning ccusage history; `0` = always recompute |
 | `IDEA_TIMEOUT` | `540` | Max seconds per idea (also capped by time left) |
 | `MAX_PARALLEL_IDEAS` | `1` | Run up to this many independent ideas concurrently per check (`1` = sequential) |
 | `MAX_IDEA_RETRIES` | `2` | Times a timed-out idea is re-queued before giving up |
@@ -240,6 +241,7 @@ Add ideas by appending lines to `ideas.txt` (top idea runs first). Each run:
 | `FALLBACK_PROVIDER` | `gpt-4o` | Fallback name; `copilot` reuses the Copilot provider, else a generic CLI (see `FALLBACK_BIN`) |
 | `FALLBACK_BIN` | _(empty)_ | CLI invoked as `<bin> -p <prompt> <flags>` (e.g. a GPT-4o/OpenAI wrapper) |
 | `FALLBACK_FLAGS` | _(empty)_ | Extra flags appended to the fallback CLI |
+| `DESKTOP_NOTIFY` | `1` | `0` suppresses desktop toast notifications (start + completion) on Linux/WSL/macOS |
 | `WEBHOOK_URL` | _(empty)_ | POST a JSON run-completion payload here; a `hooks.slack.com` / `discord.com/api/webhooks` URL gets a Slack / Discord message instead |
 | `WEBHOOK_NOTIFY_ON` | `all` | Statuses to notify on (comma list, prefix-matched) or `all` |
 | `WEBHOOK_TIMEOUT` | `10` | Webhook POST timeout (seconds) |

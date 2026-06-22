@@ -785,3 +785,21 @@ Added 5 tests:
 - **Custom urgency / icon**: `notify-send` supports `--urgency` and `--icon`;
   these could be exposed as `DESKTOP_NOTIFY_URGENCY` / `DESKTOP_NOTIFY_ICON` env
   vars if operators want finer control.
+
+## [Docs] Single env-var reference table in README
+
+Consolidated every supported env var into one reference table in the
+"Configuration (env vars)" section of `README.md`. Two previously undocumented
+vars were added:
+
+| Var | Where used |
+|---|---|
+| `AUTO_LIMIT_TTL` | Seconds to reuse the cached auto TOKEN_LIMIT before rescanning ccusage history (default 600; 0 = always recompute). Placed adjacent to `TOKEN_LIMIT`. |
+| `DESKTOP_NOTIFY` | `0` suppresses desktop toast notifications on start/completion. Placed adjacent to the other notifier vars. |
+
+All other vars (`THRESHOLD_MINUTES`, `MAX_USAGE_PERCENT`, `TOKEN_LIMIT`,
+`IDEA_TIMEOUT`, `MAX_PARALLEL_IDEAS`, `MAX_IDEA_RETRIES`, `REFILL_MINUTES`,
+`SUGGESTIONS_FILE`, `CHECK_INTERVAL`, `CLAUDE_FLAGS`, and all Copilot /
+fallback / webhook / Discord vars) were already present and were verified
+against `last_second.py` `os.getenv` calls — defaults and descriptions match
+the source.
