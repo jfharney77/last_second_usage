@@ -235,3 +235,72 @@ payload describing the run; the watcher and the queue are otherwise unchanged.
 > Python invocation required interactive approval that wasn't granted. The
 > change is additive and a no-op unless `WEBHOOK_URL` is set; run the suite to
 > confirm (incl. the 7 new `test_*notif*`/`test_*should_notify*` tests).
+
+## [Polish] Historical run analytics — Token usage efficiency and success rate charts
+
+Added a `stats` CLI subcommand and an interactive analytics panel in the
+webapp dashboard that visualize the full `ideas_done.txt` history.
+
+### `stats` command (`last_second.py`)
+
+New **`cmd_stats()`** / **`parse_done_entries()`**:
+
+- `parse_done_entries()` — shared parser for `ideas_done.txt`; returns a list
+  of `{ts, status, idea, dir}` dicts. Same regex as `webapp/app.py`'s
+  `DONE_LINE` so both consumers stay in sync.
+- `cmd_stats()` — prints three sections to the terminal:
+  1. **Headline** — total runs, successful count, overall success-rate %.
+  2. **Status breakdown** — counts + ASCII fill bar per bucketed status
+     (`ok`, `failed`, `timeout-requeued`, `timeout-gaveup`, `limit-requeued`).
+  3. **Success rate by category** — top 10 `[Tag]` categories from idea text,
+     each showing ok/total and a fill bar.
+  4. **Top projects by run count** — top 10 projects from "For the X project"
+     prefix, same format.
+- Wired into `main()` and module docstring.
+
+### Analytics panel (`webapp/app.py` + `static/index.html`)
+
+New **`GET /api/analytics`** endpoint aggregates `ideas_done.txt` into:
+- Status distribution (bucketed counts)
+- Category breakdown (labels, total, ok)
+- Top-12 project breakdown (labels, total, ok)
+- Daily run series for the last 60 days (total + ok)
+- Weekly success-rate series for the last 12 weeks (%)
+
+New full-width **"Historical analytics"** panel at the bottom of the
+dashboard, rendered with **Chart.js 4.4.4** (CDN):
+
+| Chart | Type | What it shows |
+|---|---|---|
+| Daily runs — last 60 days | Stacked bar | ok vs other per day; quick spot of active periods |
+| Weekly success rate | Area line | % of runs that completed successfully per week |
+| Status distribution | Doughnut | Share of each bucket: ok/failed/timeout/limit-requeued |
+| Success rate by category | Horizontal bar | Total vs ok per `[Tag]`; reveals which tags are risky |
+| Runs by project (top 12) | Horizontal bar | Which projects get the most ideas run |
+
+Five headline stat cards above the charts show: total runs, successful runs,
+success rate %, runs today, and projects touched.
+
+Charts are rendered on load, refresh every 120 s alongside the quota panel,
+and gracefully degrade (empty stats div) if the endpoint is unavailable.
+
+### Tests (`test_last_second.py`)
+
+Added 7 tests:
+- `test_parse_done_entries_empty` — missing file → empty list
+- `test_parse_done_entries_basic` — parses ok/exit-1; skips comments/malformed
+- `test_parse_done_entries_various_statuses` — all status variants present
+- `test_cmd_stats_empty_file` — prints "No historical runs" message
+- `test_cmd_stats_with_data` — output contains totals, categories, projects
+- `test_cmd_stats_success_rate_calculation` — 3/4 ok prints "75"
+
+### Usage
+
+```bash
+# Terminal
+python3 last_second.py stats
+
+# Webapp (run from last_second_usage/ dir)
+python3 webapp/app.py
+# Open http://localhost:8400 — scroll to "Historical analytics"
+```

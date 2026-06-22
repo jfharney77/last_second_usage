@@ -567,3 +567,91 @@ def test_notify_skipped_for_unmatched_status(monkeypatch, tmp_path):
 
     monkeypatch.setattr(ls.urllib.request, "urlopen", fail)
     assert ls.notify_run_complete("claude", "idea", "exit-1", tmp_path / "run") is False
+
+
+# ---------- analytics / stats ----------
+
+def _write_done(path, lines):
+    path.write_text("\n".join(lines) + "\n")
+
+
+def test_parse_done_entries_empty(monkeypatch, tmp_path):
+    """No done file -> empty list."""
+    monkeypatch.setattr(ls, "DONE_FILE", tmp_path / "ideas_done.txt")
+    assert ls.parse_done_entries() == []
+
+
+def test_parse_done_entries_basic(monkeypatch, tmp_path):
+    done = tmp_path / "ideas_done.txt"
+    _write_done(done, [
+        "2026-06-12 01:18 [ok] Write a Python CLI -> 20260612-011626-slug",
+        "2026-06-12 16:55 [exit-1] Build a Flask app -> 20260612-165512-slug2",
+        "# this is a comment that should be skipped",
+        "malformed line without proper format",
+    ])
+    monkeypatch.setattr(ls, "DONE_FILE", done)
+    entries = ls.parse_done_entries()
+    assert len(entries) == 2
+    assert entries[0]["status"] == "ok"
+    assert entries[0]["idea"] == "Write a Python CLI"
+    assert entries[1]["status"] == "exit-1"
+
+
+def test_parse_done_entries_various_statuses(monkeypatch, tmp_path):
+    done = tmp_path / "ideas_done.txt"
+    _write_done(done, [
+        "2026-06-14 02:19 [ok] idea A -> dirA",
+        "2026-06-14 02:24 [exit-1] idea B -> dirB",
+        "2026-06-14 02:25 [timeout] idea C -> dirC",
+        "2026-06-14 02:28 [limit-requeued] idea D -> dirD",
+        "2026-06-14 02:29 [timeout-gaveup] idea E -> dirE",
+        "2026-06-14 02:31 [timeout-requeued (1/2)] idea F -> dirF",
+    ])
+    monkeypatch.setattr(ls, "DONE_FILE", done)
+    entries = ls.parse_done_entries()
+    assert len(entries) == 6
+    statuses = [e["status"] for e in entries]
+    assert "ok" in statuses
+    assert "exit-1" in statuses
+    assert "timeout-gaveup" in statuses
+
+
+def test_cmd_stats_empty_file(monkeypatch, tmp_path, capsys):
+    monkeypatch.setattr(ls, "DONE_FILE", tmp_path / "ideas_done.txt")
+    ls.cmd_stats()
+    out = capsys.readouterr().out
+    assert "No historical runs" in out
+
+
+def test_cmd_stats_with_data(monkeypatch, tmp_path, capsys):
+    done = tmp_path / "ideas_done.txt"
+    _write_done(done, [
+        "2026-06-14 02:19 [ok] For the last_second_usage project: [Polish] Add charts -> dirA",
+        "2026-06-14 02:24 [ok] For the last_second_usage project: [UX] Better status -> dirB",
+        "2026-06-14 02:25 [exit-1] For the stock-agents project: [New capability] Alerts -> dirC",
+        "2026-06-14 02:28 [limit-requeued] For the slides2video project: [Integration] Upload -> dirD",
+    ])
+    monkeypatch.setattr(ls, "DONE_FILE", done)
+    ls.cmd_stats()
+    out = capsys.readouterr().out
+    assert "Total runs" in out
+    assert "4" in out        # 4 total
+    assert "2" in out        # 2 ok
+    assert "Success rate" in out
+    assert "Polish" in out   # category appears
+    assert "last_second_usage" in out  # project appears
+
+
+def test_cmd_stats_success_rate_calculation(monkeypatch, tmp_path, capsys):
+    done = tmp_path / "ideas_done.txt"
+    # 3 ok out of 4 total = 75%
+    _write_done(done, [
+        "2026-06-14 02:19 [ok] For the x project: [UX] idea1 -> d1",
+        "2026-06-14 02:20 [ok] For the x project: [UX] idea2 -> d2",
+        "2026-06-14 02:21 [ok] For the x project: [UX] idea3 -> d3",
+        "2026-06-14 02:22 [exit-1] For the x project: [UX] idea4 -> d4",
+    ])
+    monkeypatch.setattr(ls, "DONE_FILE", done)
+    ls.cmd_stats()
+    out = capsys.readouterr().out
+    assert "75" in out  # 75% success rate

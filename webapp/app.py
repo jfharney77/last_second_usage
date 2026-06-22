@@ -185,6 +185,122 @@ def get_quota():
     return {"providers": providers}
 
 
+@app.get("/api/analytics")
+def get_analytics():
+    """Aggregate ideas_done.txt into charts-ready analytics."""
+    import collections
+    import re as _re
+
+    tag_re = _re.compile(r'\[([A-Za-z][A-Za-z\s/]+?)\]')
+    proj_re = _re.compile(r'[Ff]or the (\S+) project')
+
+    entries = []
+    if DONE_FILE.exists():
+        for line in DONE_FILE.read_text().splitlines():
+            m = DONE_LINE.match(line.strip())
+            if m:
+                entries.append(m.groupdict())
+
+    def bucket(status: str) -> str:
+        if status == "ok":
+            return "ok"
+        if status.startswith("exit-"):
+            return "failed"
+        if status.startswith("timeout-gaveup"):
+            return "timeout-gaveup"
+        if status.startswith("timeout"):
+            return "timeout-requeued"
+        if status.startswith("limit"):
+            return "limit-requeued"
+        return "other"
+
+    # Status distribution
+    status_counts: dict[str, int] = collections.Counter()
+    for e in entries:
+        status_counts[bucket(e["status"])] += 1
+
+    # Category breakdown (parse first [Tag] from idea text)
+    cat_total: dict[str, int] = collections.Counter()
+    cat_ok: dict[str, int] = collections.Counter()
+    for e in entries:
+        m = tag_re.search(e["idea"])
+        tag = m.group(1).strip() if m else "untagged"
+        cat_total[tag] += 1
+        if e["status"] == "ok":
+            cat_ok[tag] += 1
+
+    # Project breakdown (top 12)
+    proj_total: dict[str, int] = collections.Counter()
+    proj_ok: dict[str, int] = collections.Counter()
+    for e in entries:
+        m = proj_re.search(e["idea"])
+        proj = m.group(1) if m else "misc"
+        proj_total[proj] += 1
+        if e["status"] == "ok":
+            proj_ok[proj] += 1
+    top_projects = [k for k, _ in proj_total.most_common(12)]
+
+    # Daily runs for last 60 days
+    daily_total: dict[str, int] = collections.defaultdict(int)
+    daily_ok: dict[str, int] = collections.defaultdict(int)
+    for e in entries:
+        day = e["ts"][:10]
+        daily_total[day] += 1
+        if e["status"] == "ok":
+            daily_ok[day] += 1
+
+    today = dt.date.today()
+    days = [(today - dt.timedelta(days=i)).isoformat() for i in range(59, -1, -1)]
+
+    # Success rate per week (last 12 weeks) for the trend sparkline
+    weekly_ok: dict[str, int] = collections.defaultdict(int)
+    weekly_total: dict[str, int] = collections.defaultdict(int)
+    for e in entries:
+        try:
+            d = dt.date.fromisoformat(e["ts"][:10])
+        except ValueError:
+            continue
+        week = (d - dt.timedelta(days=d.weekday())).isoformat()  # Monday of that week
+        weekly_total[week] += 1
+        if e["status"] == "ok":
+            weekly_ok[week] += 1
+    weeks = [(today - dt.timedelta(weeks=i)).isoformat() for i in range(11, -1, -1)]
+    # Align to Monday
+    weeks = [(dt.date.fromisoformat(w) - dt.timedelta(days=dt.date.fromisoformat(w).weekday())).isoformat()
+             for w in weeks]
+    weeks = sorted(set(weeks))[-12:]
+
+    return {
+        "total": len(entries),
+        "status_counts": dict(status_counts),
+        "categories": {
+            "labels": list(cat_total.keys()),
+            "total": [cat_total[k] for k in cat_total],
+            "ok": [cat_ok.get(k, 0) for k in cat_total],
+        },
+        "projects": {
+            "labels": top_projects,
+            "total": [proj_total[k] for k in top_projects],
+            "ok": [proj_ok.get(k, 0) for k in top_projects],
+        },
+        "daily": {
+            "dates": days,
+            "total": [daily_total.get(d, 0) for d in days],
+            "ok": [daily_ok.get(d, 0) for d in days],
+        },
+        "weekly": {
+            "dates": weeks,
+            "total": [weekly_total.get(w, 0) for w in weeks],
+            "ok": [weekly_ok.get(w, 0) for w in weeks],
+            "rate": [
+                round(weekly_ok.get(w, 0) / weekly_total[w] * 100, 1)
+                if weekly_total.get(w) else None
+                for w in weeks
+            ],
+        },
+    }
+
+
 @app.get("/api/log")
 def get_log(lines: int = 100):
     if not WATCH_LOG.exists():

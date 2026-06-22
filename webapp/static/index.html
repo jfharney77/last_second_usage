@@ -64,6 +64,20 @@
   .gauge { height: 6px; border-radius: 4px; background: #262a36; overflow: hidden; margin-top: 8px; }
   .gauge > i { display: block; height: 100%; background: var(--accent); }
   @media (max-width: 1000px) { main, #side { grid-template-columns: 1fr; } }
+  #analytics { grid-column: 1 / -1; }
+  #analytics .charts { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+    gap: 16px; padding: 14px; }
+  #analytics .chart-wrap { background: var(--bg); border: 1px solid var(--border);
+    border-radius: 6px; padding: 12px; }
+  #analytics .chart-wrap h3 { margin: 0 0 10px; font-size: 12px; text-transform: uppercase;
+    letter-spacing: .06em; color: var(--dim); }
+  #analytics canvas { display: block; max-height: 220px; }
+  #analytics .stat-row { display: flex; gap: 16px; padding: 12px 14px;
+    border-bottom: 1px solid var(--border); flex-wrap: wrap; }
+  #analytics .stat { background: var(--bg); border: 1px solid var(--border);
+    border-radius: 6px; padding: 10px 16px; text-align: center; flex: 1; min-width: 80px; }
+  #analytics .stat .val { font-size: 22px; font-weight: 700; color: var(--accent); }
+  #analytics .stat .lbl { font-size: 11px; color: var(--dim); margin-top: 2px; }
   #status-banner {
     padding: 7px 24px; border-bottom: 1px solid var(--border);
     display: flex; align-items: center; gap: 20px; flex-wrap: wrap;
@@ -130,7 +144,34 @@
       <div class="body"><pre id="log"></pre></div>
     </div>
   </div>
+  <div class="panel" id="analytics">
+    <h2>Historical analytics</h2>
+    <div class="stat-row" id="analytics-stats"></div>
+    <div class="charts">
+      <div class="chart-wrap" style="grid-column: span 2">
+        <h3>Daily runs — last 60 days</h3>
+        <canvas id="chart-daily"></canvas>
+      </div>
+      <div class="chart-wrap">
+        <h3>Weekly success rate (%)</h3>
+        <canvas id="chart-weekly"></canvas>
+      </div>
+      <div class="chart-wrap">
+        <h3>Status distribution</h3>
+        <canvas id="chart-status"></canvas>
+      </div>
+      <div class="chart-wrap" style="grid-column: span 2">
+        <h3>Success rate by category</h3>
+        <canvas id="chart-category"></canvas>
+      </div>
+      <div class="chart-wrap" style="grid-column: span 2">
+        <h3>Runs by project (top 12)</h3>
+        <canvas id="chart-projects"></canvas>
+      </div>
+    </div>
+  </div>
 </main>
+<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.4/dist/chart.umd.min.js"></script>
 <script>
 let allRuns = [], selected = null;
 
@@ -318,10 +359,158 @@ document.getElementById("f-provider").onchange = renderRuns;
 document.getElementById("f-status").onchange = renderRuns;
 load();
 loadQuota();
+loadAnalytics();
 setInterval(load, 30000);
 // Quota polls the live ccusage/Copilot sources, which is heavier, so refresh it
 // on a slower cadence than the filesystem-backed run list.
 setInterval(loadQuota, 120000);
+setInterval(loadAnalytics, 120000);
+
+// ---- Analytics ----
+const CHART_BG = "#181b24";
+const C_OK     = "#3fb96b";
+const C_FAIL   = "#e05c5c";
+const C_OTHER  = "#e8a33d";
+const C_TOTAL  = "#6e9fff";
+const STATUS_COLORS = {ok:"#3fb96b", failed:"#e05c5c", "timeout-requeued":"#e8a33d",
+  "timeout-gaveup":"#c44040", "limit-requeued":"#6e9fff", other:"#8b90a0"};
+
+let _charts = {};
+
+function mkChart(id, cfg) {
+  if (_charts[id]) _charts[id].destroy();
+  const ctx = document.getElementById(id);
+  if (!ctx) return;
+  Chart.defaults.color = "#8b90a0";
+  Chart.defaults.borderColor = "#2a2e3b";
+  _charts[id] = new Chart(ctx, cfg);
+}
+
+function renderAnalytics(d) {
+  // Headline stats
+  const total = d.total;
+  const okCount = d.status_counts.ok ?? 0;
+  const rate = total ? (okCount / total * 100).toFixed(1) : "—";
+  const today = new Date().toISOString().slice(0, 10);
+  const todayIdx = d.daily.dates.indexOf(today);
+  const todayTotal = todayIdx >= 0 ? d.daily.total[todayIdx] : 0;
+  document.getElementById("analytics-stats").innerHTML = [
+    {val: total, lbl: "Total runs"},
+    {val: okCount, lbl: "Successful"},
+    {val: `${rate}%`, lbl: "Success rate"},
+    {val: todayTotal, lbl: "Runs today"},
+    {val: Object.keys(d.projects.labels ?? {}).length || d.projects.labels.length, lbl: "Projects touched"},
+  ].map(s => `<div class="stat"><div class="val">${esc(String(s.val))}</div><div class="lbl">${esc(s.lbl)}</div></div>`).join("");
+
+  // Daily bar chart
+  mkChart("chart-daily", {
+    type: "bar",
+    data: {
+      labels: d.daily.dates.map(x => x.slice(5)),  // "MM-DD"
+      datasets: [
+        {label: "ok", data: d.daily.ok, backgroundColor: C_OK, stack: "s"},
+        {label: "other", data: d.daily.total.map((t, i) => t - d.daily.ok[i]),
+          backgroundColor: C_FAIL, stack: "s"},
+      ],
+    },
+    options: {
+      responsive: true, maintainAspectRatio: true, animation: false,
+      plugins: {legend: {display: true, position: "top"},
+        tooltip: {mode: "index", intersect: false}},
+      scales: {x: {ticks: {maxTicksLimit: 20, maxRotation: 0}}, y: {beginAtZero: true, ticks: {precision: 0}}},
+    },
+  });
+
+  // Weekly success rate line
+  mkChart("chart-weekly", {
+    type: "line",
+    data: {
+      labels: d.weekly.dates.map(x => x.slice(5)),
+      datasets: [{
+        label: "Success %", data: d.weekly.rate,
+        borderColor: C_OK, backgroundColor: "rgba(63,185,107,.15)",
+        fill: true, tension: 0.3, pointRadius: 4, spanGaps: true,
+      }],
+    },
+    options: {
+      responsive: true, maintainAspectRatio: true, animation: false,
+      plugins: {legend: {display: false}},
+      scales: {y: {min: 0, max: 100, ticks: {callback: v => v + "%"}}},
+    },
+  });
+
+  // Status donut
+  const statusLabels = Object.keys(d.status_counts);
+  mkChart("chart-status", {
+    type: "doughnut",
+    data: {
+      labels: statusLabels,
+      datasets: [{
+        data: statusLabels.map(k => d.status_counts[k]),
+        backgroundColor: statusLabels.map(k => STATUS_COLORS[k] ?? "#8b90a0"),
+        borderWidth: 0,
+      }],
+    },
+    options: {
+      responsive: true, maintainAspectRatio: true, animation: false,
+      plugins: {legend: {position: "right"}},
+    },
+  });
+
+  // Category horizontal bar (success rate %)
+  const cats = d.categories.labels;
+  const catRate = cats.map((_, i) =>
+    d.categories.total[i] ? +(d.categories.ok[i] / d.categories.total[i] * 100).toFixed(1) : 0);
+  const catOrder = cats.map((_, i) => i).sort((a, b) => d.categories.total[b] - d.categories.total[a]).slice(0, 10);
+  mkChart("chart-category", {
+    type: "bar",
+    data: {
+      labels: catOrder.map(i => cats[i]),
+      datasets: [
+        {label: "Total", data: catOrder.map(i => d.categories.total[i]), backgroundColor: C_TOTAL},
+        {label: "Successful", data: catOrder.map(i => d.categories.ok[i]), backgroundColor: C_OK},
+      ],
+    },
+    options: {
+      indexAxis: "y", responsive: true, maintainAspectRatio: false,
+      animation: false, plugins: {legend: {display: true, position: "top"}},
+      scales: {x: {beginAtZero: true, ticks: {precision: 0}}},
+    },
+  });
+  document.querySelector("#chart-category").parentElement.style.height =
+    `${Math.max(140, catOrder.length * 28 + 40)}px`;
+  document.getElementById("chart-category").style.maxHeight = "none";
+
+  // Projects horizontal bar
+  mkChart("chart-projects", {
+    type: "bar",
+    data: {
+      labels: d.projects.labels,
+      datasets: [
+        {label: "Total", data: d.projects.total, backgroundColor: C_TOTAL},
+        {label: "Successful", data: d.projects.ok, backgroundColor: C_OK},
+      ],
+    },
+    options: {
+      indexAxis: "y", responsive: true, maintainAspectRatio: false,
+      animation: false, plugins: {legend: {display: true, position: "top"}},
+      scales: {x: {beginAtZero: true, ticks: {precision: 0}}},
+    },
+  });
+  const projHeight = Math.max(140, d.projects.labels.length * 28 + 40);
+  document.querySelector("#chart-projects").parentElement.style.height = `${projHeight}px`;
+  document.getElementById("chart-projects").style.maxHeight = "none";
+}
+
+async function loadAnalytics() {
+  try {
+    const d = await (await fetch("/api/analytics")).json();
+    renderAnalytics(d);
+  } catch (e) {
+    document.getElementById("analytics-stats").innerHTML =
+      '<span style="color:var(--dim)">Analytics unavailable</span>';
+  }
+}
 </script>
 </body>
 </html>

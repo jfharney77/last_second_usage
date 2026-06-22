@@ -23,6 +23,7 @@ Commands:
                       prov = claude (default) or copilot.
     prioritize        Re-order ideas.txt by estimated impact/effort.
     generate          Generate ideas now if the queue is low (normally auto-runs during check).
+    stats             Print historical run analytics (success rate, category breakdown).
     pause               Pause the queue; check/watch skip processing until resumed.
     resume              Resume the queue after a pause.
     notify-test         Send a test webhook/Slack notification (verify WEBHOOK_URL).
@@ -1171,6 +1172,88 @@ def cmd_watch() -> None:
         time.sleep(CHECK_INTERVAL)
 
 
+def parse_done_entries() -> list[dict]:
+    """Return all parsed entries from ideas_done.txt as dicts with ts/status/idea/dir."""
+    if not DONE_FILE.exists():
+        return []
+    pattern = re.compile(
+        r"^(?P<ts>\d{4}-\d{2}-\d{2} \d{2}:\d{2}) \[(?P<status>[^\]]+)\] (?P<idea>.*) -> (?P<dir>\S+)$"
+    )
+    entries = []
+    for ln in DONE_FILE.read_text().splitlines():
+        m = pattern.match(ln.strip())
+        if m:
+            entries.append(m.groupdict())
+    return entries
+
+
+def cmd_stats() -> None:
+    """Print a summary of historical run analytics from ideas_done.txt."""
+    from collections import Counter, defaultdict
+    entries = parse_done_entries()
+    if not entries:
+        print("No historical runs found in ideas_done.txt.")
+        return
+
+    total = len(entries)
+    status_counts: dict[str, int] = Counter()
+    cat_total: dict[str, int] = Counter()
+    cat_ok: dict[str, int] = Counter()
+    proj_total: dict[str, int] = Counter()
+    proj_ok: dict[str, int] = Counter()
+    tag_re = re.compile(r"\[([A-Za-z][A-Za-z\s/]+?)\]")
+    proj_re = re.compile(r"[Ff]or the (\S+) project")
+
+    for e in entries:
+        s = e["status"]
+        bucket = ("ok" if s == "ok"
+                  else "failed" if s.startswith("exit-")
+                  else "timeout-gaveup" if s == "timeout-gaveup"
+                  else "timeout-requeued" if s.startswith("timeout")
+                  else "limit-requeued" if s.startswith("limit")
+                  else "other")
+        status_counts[bucket] += 1
+        m = tag_re.search(e["idea"])
+        tag = m.group(1).strip() if m else "untagged"
+        cat_total[tag] += 1
+        if e["status"] == "ok":
+            cat_ok[tag] += 1
+        m2 = proj_re.search(e["idea"])
+        proj = m2.group(1) if m2 else "misc"
+        proj_total[proj] += 1
+        if e["status"] == "ok":
+            proj_ok[proj] += 1
+
+    ok_count = status_counts.get("ok", 0)
+    rate = ok_count / total * 100 if total else 0.0
+
+    print(_c("Historical run analytics", "1"))
+    print()
+    print(f"  Total runs      : {_c(str(total), '1')}")
+    print(f"  Successful      : {_c(str(ok_count), '32')}  ({_pct_color(rate)} success rate)")
+    print()
+    print(_c("  Status breakdown", "1"))
+    for status, count in sorted(status_counts.items(), key=lambda x: -x[1]):
+        bar = _bar(count, total, width=10)
+        pct = count / total * 100
+        code = "32" if status == "ok" else ("31" if status in ("failed", "timeout-gaveup") else "33")
+        print(f"    {_c(status, code):<30} {count:4d}  {bar}  {pct:.0f}%")
+    print()
+    print(_c("  Success rate by category", "1"))
+    for tag, t in sorted(cat_total.items(), key=lambda x: -x[1])[:10]:
+        ok = cat_ok.get(tag, 0)
+        r = ok / t * 100 if t else 0.0
+        bar = _bar(ok, t, width=10)
+        print(f"    {tag:<25}  {ok:3d}/{t:3d}  {bar}  {r:.0f}%")
+    print()
+    print(_c("  Top projects by run count", "1"))
+    for proj, t in proj_total.most_common(10):
+        ok = proj_ok.get(proj, 0)
+        r = ok / t * 100 if t else 0.0
+        bar = _bar(ok, t, width=10)
+        print(f"    {proj:<25}  {ok:3d}/{t:3d}  {bar}  {r:.0f}%")
+
+
 def cmd_notify_test() -> None:
     """Send a test run-completion notification to verify webhook wiring."""
     if not WEBHOOK_URL:
@@ -1215,6 +1298,8 @@ def main() -> None:
         cmd_prioritize()
     elif cmd == "generate":
         cmd_generate()
+    elif cmd == "stats":
+        cmd_stats()
     elif cmd == "plan":
         cmd_plan()
     elif cmd == "notify-test":
