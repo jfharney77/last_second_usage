@@ -28,7 +28,40 @@ python3 last_second.py check             # evaluate once; run ideas if triggered
 python3 last_second.py watch             # poll every 60s (leave running in a terminal)
 python3 last_second.py run-one           # force-run the next idea on Claude now (testing)
 python3 last_second.py run-one copilot   # force-run the next idea on Copilot now
+python3 last_second.py notify-test       # send a test webhook/Slack notification
 ```
+
+## Run-completion notifications (webhook / Slack, opt-in)
+
+Set `WEBHOOK_URL` and every finished run POSTs a small JSON payload describing
+the run, so you find out when an idea completes without watching the terminal:
+
+```json
+{
+  "event": "run_complete",
+  "project": "last_second_usage",
+  "provider": "claude",
+  "idea": "For the … project: …",
+  "status": "ok",
+  "ok": true,
+  "run_dir": "20260622-101500-some-idea",
+  "timestamp": "2026-06-22T10:20:00+00:00"
+}
+```
+
+A **Slack incoming-webhook** URL (one containing `hooks.slack.com`) is
+auto-detected and sent a Slack-shaped `{"text": …}` message instead, so it
+renders as a channel post. Notifying is best-effort — a failed/unreachable
+webhook is logged and never interrupts or fails a run.
+
+```bash
+export WEBHOOK_URL="https://hooks.slack.com/services/XXX/YYY/ZZZ"
+python3 last_second.py notify-test       # verify it's wired up
+```
+
+Use `WEBHOOK_NOTIFY_ON` to filter by status (comma list, prefix-matched), e.g.
+`WEBHOOK_NOTIFY_ON=ok,timeout-gaveup` to only ping on successes and final
+timeouts; the default `all` notifies on every completion.
 
 ## GitHub Copilot (second provider, opt-in)
 
@@ -103,6 +136,9 @@ Add ideas by appending lines to `ideas.txt` (top idea runs first). Each run:
 | `COPILOT_USAGE_CMD` | _(empty)_ | Shell cmd printing usage JSON (wins over the file) |
 | `COPILOT_BIN` | `copilot` | Copilot CLI used to run an idea |
 | `COPILOT_FLAGS` | `--allow-all-tools` | Extra flags for `copilot -p` |
+| `WEBHOOK_URL` | _(empty)_ | POST a JSON run-completion payload here; a `hooks.slack.com` URL gets a Slack message instead |
+| `WEBHOOK_NOTIFY_ON` | `all` | Statuses to notify on (comma list, prefix-matched) or `all` |
+| `WEBHOOK_TIMEOUT` | `10` | Webhook POST timeout (seconds) |
 
 For fully autonomous runs (letting ideas execute shell commands without
 prompts) set `CLAUDE_FLAGS="--dangerously-skip-permissions"` — runs happen in

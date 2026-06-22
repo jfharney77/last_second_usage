@@ -25,6 +25,7 @@ Commands:
     generate          Generate ideas now if the queue is low (normally auto-runs during check).
     pause               Pause the queue; check/watch skip processing until resumed.
     resume              Resume the queue after a pause.
+    notify-test         Send a test webhook/Slack notification (verify WEBHOOK_URL).
 
 Trigger conditions (env-overridable):
     THRESHOLD_MINUTES  default 45   - minutes left in the block to activate
@@ -35,6 +36,15 @@ Trigger conditions (env-overridable):
                                       by the time remaining in the block)
     CHECK_INTERVAL     default 60   - watch-mode polling interval (seconds)
     CLAUDE_FLAGS       default "--permission-mode acceptEdits"
+
+Run-completion notifier (optional; off unless WEBHOOK_URL is set):
+    WEBHOOK_URL        default ""   - POST a JSON payload here when a run finishes.
+                                      A Slack incoming-webhook URL (contains
+                                      "hooks.slack.com") is auto-detected and sent
+                                      a Slack-shaped {"text": ...} message instead.
+    WEBHOOK_NOTIFY_ON  default all  - comma list of statuses to notify on (prefix
+                                      match, e.g. "ok,timeout-gaveup"), or "all".
+    WEBHOOK_TIMEOUT    default 10   - POST timeout in seconds.
 
 Copilot provider (all opt-in; ignored unless COPILOT_ENABLED is set):
     COPILOT_ENABLED            default 0    - 1 enables Copilot monitoring
@@ -70,6 +80,8 @@ import subprocess
 import sys
 import textwrap
 import time
+import urllib.error
+import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
@@ -98,6 +110,18 @@ CHECK_INTERVAL = int(os.getenv("CHECK_INTERVAL", "60"))
 # a few minutes of staleness is harmless and saves scanning ~30+ blocks each poll.
 AUTO_LIMIT_TTL = int(os.getenv("AUTO_LIMIT_TTL", "600"))
 CLAUDE_FLAGS = os.getenv("CLAUDE_FLAGS", "--permission-mode acceptEdits").split()
+
+# ---------- run-completion notifier (optional webhook / Slack) ----------
+# When WEBHOOK_URL is set, every finished run POSTs a small JSON payload
+# describing the run (idea, provider, status, run dir). A Slack incoming
+# webhook URL (contains "hooks.slack.com") is auto-detected and sent the
+# Slack-shaped {"text": ...} body instead of the raw payload. Notifying is
+# best-effort: failures are logged and never interrupt a run. WEBHOOK_NOTIFY_ON
+# is a comma list of statuses to notify on, or "all" (default); statuses are
+# matched by prefix so "timeout" covers "timeout-requeued (1/2)" etc.
+WEBHOOK_URL = os.getenv("WEBHOOK_URL", "").strip()
+WEBHOOK_TIMEOUT = int(os.getenv("WEBHOOK_TIMEOUT", "10"))
+WEBHOOK_NOTIFY_ON = os.getenv("WEBHOOK_NOTIFY_ON", "all").strip()
 
 # ---------- Copilot provider (optional second service) ----------
 # GitHub Copilot meters "premium requests" against a *monthly* allowance rather
@@ -753,6 +777,61 @@ def mark_done(idea: str, status: str, run_dir: Path) -> None:
         f.write(f"{dt.datetime.now():%Y-%m-%d %H:%M} [{status}] {idea} -> {run_dir.name}\n")
 
 
+def _should_notify(status: str) -> bool:
+    """Whether a run with this status matches WEBHOOK_NOTIFY_ON (prefix match)."""
+    spec = WEBHOOK_NOTIFY_ON.lower()
+    if not spec or spec == "all":
+        return True
+    return any(status.lower().startswith(w.strip()) for w in spec.split(",") if w.strip())
+
+
+def build_notification(provider_name: str, idea: str, status: str,
+                       run_dir: Path, url: str) -> "tuple[bytes, dict]":
+    """Build the POST body + headers for one finished run.
+
+    A generic webhook receives the full structured payload; a Slack incoming
+    webhook (URL contains "hooks.slack.com") receives a Slack-shaped
+    {"text": ...} summary so the message renders in a channel.
+    """
+    succeeded = status == "ok"
+    payload = {
+        "event": "run_complete",
+        "project": BASE_DIR.name,
+        "provider": provider_name,
+        "idea": idea,
+        "status": status,
+        "ok": succeeded,
+        "run_dir": run_dir.name,
+        "timestamp": dt.datetime.now(dt.timezone.utc).isoformat(),
+    }
+    if "hooks.slack.com" in url:
+        icon = ":white_check_mark:" if succeeded else ":warning:"
+        text = (f"{icon} *last_second_usage* run finished — `{status}`\n"
+                f"*Provider:* {provider_name}   *Run:* `{run_dir.name}`\n"
+                f"*Idea:* {idea}")
+        body = json.dumps({"text": text}).encode()
+    else:
+        body = json.dumps(payload).encode()
+    return body, {"Content-Type": "application/json"}
+
+
+def notify_run_complete(provider_name: str, idea: str, status: str, run_dir: Path) -> bool:
+    """POST a run-completion notification if a webhook is configured and the
+    status matches WEBHOOK_NOTIFY_ON. Best-effort: never raises, returns whether
+    a notification was actually sent."""
+    if not WEBHOOK_URL or not _should_notify(status):
+        return False
+    try:
+        body, headers = build_notification(provider_name, idea, status, run_dir, WEBHOOK_URL)
+        req = urllib.request.Request(WEBHOOK_URL, data=body, headers=headers, method="POST")
+        with urllib.request.urlopen(req, timeout=WEBHOOK_TIMEOUT) as resp:
+            log(f"[{provider_name}] Notified webhook ({resp.status}) for status {status}.")
+        return True
+    except Exception as e:
+        log(f"[{provider_name}] Webhook notification failed: {e}")
+        return False
+
+
 # ---------- running an idea ----------
 
 def slugify(text: str) -> str:
@@ -860,6 +939,7 @@ def run_idea(provider: Provider, idea: str, time_budget_s: int) -> str:
     elif status == "ok":
         clear_retry(idea)
     mark_done(idea, status, run_dir)
+    notify_run_complete(provider.name, idea, status, run_dir)
     log(f"[{provider.name}] Idea finished with status: {status}")
     return status
 
@@ -1091,6 +1171,23 @@ def cmd_watch() -> None:
         time.sleep(CHECK_INTERVAL)
 
 
+def cmd_notify_test() -> None:
+    """Send a test run-completion notification to verify webhook wiring."""
+    if not WEBHOOK_URL:
+        print("WEBHOOK_URL is not set; nothing to notify. "
+              "Set WEBHOOK_URL to a webhook or Slack incoming-webhook URL.")
+        sys.exit(1)
+    kind = "Slack" if "hooks.slack.com" in WEBHOOK_URL else "generic webhook"
+    print(f"Sending test notification to {kind}: {WEBHOOK_URL}")
+    sent = notify_run_complete("claude", "Test notification from last_second_usage",
+                               "ok", RUNS_DIR / "test-run")
+    if sent:
+        print("Test notification sent.")
+    else:
+        print("Test notification was not sent (see log above).")
+        sys.exit(1)
+
+
 def cmd_run_one(provider_name: str = "claude") -> None:
     provider = provider_by_name(provider_name)
     idea = pop_idea()
@@ -1120,6 +1217,8 @@ def main() -> None:
         cmd_generate()
     elif cmd == "plan":
         cmd_plan()
+    elif cmd == "notify-test":
+        cmd_notify_test()
     else:
         print(__doc__)
         sys.exit(2)

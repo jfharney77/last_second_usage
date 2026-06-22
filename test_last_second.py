@@ -483,3 +483,87 @@ def test_plan_does_not_mutate_queue(mock_ccusage, state_files, monkeypatch):
     # Queue, done log untouched by a dry run.
     assert state_files["IDEAS_FILE"].read_text() == before
     assert not state_files["DONE_FILE"].exists()
+
+
+# ---------- run-completion webhook notifier ----------
+
+def test_should_notify_all_default(monkeypatch):
+    monkeypatch.setattr(ls, "WEBHOOK_NOTIFY_ON", "all")
+    assert ls._should_notify("ok")
+    assert ls._should_notify("timeout-gaveup")
+
+
+def test_should_notify_prefix_filter(monkeypatch):
+    monkeypatch.setattr(ls, "WEBHOOK_NOTIFY_ON", "ok,timeout")
+    assert ls._should_notify("ok")
+    assert ls._should_notify("timeout-requeued (1/2)")  # prefix match
+    assert not ls._should_notify("exit-1")
+
+
+def test_build_notification_generic_payload(tmp_path):
+    body, headers = ls.build_notification(
+        "claude", "do a thing", "ok", tmp_path / "20260622-run", "https://example.com/hook")
+    assert headers["Content-Type"] == "application/json"
+    data = json.loads(body)
+    assert data["event"] == "run_complete"
+    assert data["provider"] == "claude"
+    assert data["idea"] == "do a thing"
+    assert data["status"] == "ok"
+    assert data["ok"] is True
+    assert data["run_dir"] == "20260622-run"
+
+
+def test_build_notification_slack_shape(tmp_path):
+    body, _ = ls.build_notification(
+        "copilot", "fix bug", "exit-1", tmp_path / "run-x",
+        "https://hooks.slack.com/services/XXX")
+    data = json.loads(body)
+    assert set(data.keys()) == {"text"}
+    assert "exit-1" in data["text"]
+    assert "fix bug" in data["text"]
+
+
+def test_notify_disabled_when_no_url(monkeypatch, tmp_path):
+    monkeypatch.setattr(ls, "WEBHOOK_URL", "")
+    assert ls.notify_run_complete("claude", "idea", "ok", tmp_path / "run") is False
+
+
+def test_notify_posts_and_survives_errors(monkeypatch, tmp_path):
+    posted = {}
+
+    class FakeResp:
+        status = 200
+        def __enter__(self):
+            return self
+        def __exit__(self, *a):
+            return False
+
+    def fake_urlopen(req, timeout=None):
+        posted["url"] = req.full_url
+        posted["body"] = req.data
+        return FakeResp()
+
+    monkeypatch.setattr(ls, "WEBHOOK_URL", "https://example.com/hook")
+    monkeypatch.setattr(ls, "WEBHOOK_NOTIFY_ON", "all")
+    monkeypatch.setattr(ls.urllib.request, "urlopen", fake_urlopen)
+    assert ls.notify_run_complete("claude", "idea", "ok", tmp_path / "run") is True
+    assert posted["url"] == "https://example.com/hook"
+    assert json.loads(posted["body"])["status"] == "ok"
+
+    def boom(req, timeout=None):
+        raise ls.urllib.error.URLError("network down")
+
+    monkeypatch.setattr(ls.urllib.request, "urlopen", boom)
+    # Failure is swallowed: returns False, never raises.
+    assert ls.notify_run_complete("claude", "idea", "ok", tmp_path / "run") is False
+
+
+def test_notify_skipped_for_unmatched_status(monkeypatch, tmp_path):
+    monkeypatch.setattr(ls, "WEBHOOK_URL", "https://example.com/hook")
+    monkeypatch.setattr(ls, "WEBHOOK_NOTIFY_ON", "ok")
+
+    def fail(*a, **k):
+        raise AssertionError("urlopen should not be called for filtered status")
+
+    monkeypatch.setattr(ls.urllib.request, "urlopen", fail)
+    assert ls.notify_run_complete("claude", "idea", "exit-1", tmp_path / "run") is False

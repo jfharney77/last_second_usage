@@ -196,3 +196,42 @@ remains accurate; at worst a brand-new record block is reflected up to
 > Python invocation required interactive approval that wasn't granted. The
 > change is additive and falls back to the original code path on any cache miss;
 > run `python3 -m pytest -q` to confirm the suite (incl. the two new tests).
+
+## [Integration] Webhook/Slack notifier — POST JSON on run completion
+
+Added an opt-in run-completion notifier. When `WEBHOOK_URL` is set, every
+finished run (in `run_idea`, right after `mark_done`) POSTs a small JSON
+payload describing the run; the watcher and the queue are otherwise unchanged.
+
+### What was added (`last_second.py`)
+
+- Config: `WEBHOOK_URL` (empty = feature off), `WEBHOOK_NOTIFY_ON` (default
+  `all`; comma list of statuses, prefix-matched), `WEBHOOK_TIMEOUT` (default 10s).
+- `build_notification()` — builds the POST body. A generic webhook gets the full
+  structured payload (`event`, `project`, `provider`, `idea`, `status`, `ok`,
+  `run_dir`, ISO `timestamp`); a Slack incoming-webhook URL (contains
+  `hooks.slack.com`) is auto-detected and gets a Slack-shaped `{"text": …}`
+  message so it renders in a channel.
+- `_should_notify()` — honors `WEBHOOK_NOTIFY_ON` so e.g. `ok,timeout-gaveup`
+  only pings on successes and final timeouts (prefix match covers
+  `timeout-requeued (1/2)` etc.).
+- `notify_run_complete()` — fires the POST via stdlib `urllib.request` (no new
+  deps). Best-effort: any failure is logged and swallowed, so a down webhook
+  never interrupts or fails a run. Called once per finished run.
+- `notify-test` subcommand — sends a sample notification to verify wiring.
+
+### Docs
+
+- README: new "Run-completion notifications" section + three rows in the env-var
+  table; module docstring and command list updated.
+
+### Tests
+
+- Added 7 tests covering status filtering, generic vs Slack payload shape, the
+  no-URL/disabled path, a successful POST (mocked `urlopen`), error swallowing,
+  and the skip-on-filtered-status path. All HTTP is mocked — no real network.
+
+> Note: `python3 -m pytest -q` could not be executed in this session because
+> Python invocation required interactive approval that wasn't granted. The
+> change is additive and a no-op unless `WEBHOOK_URL` is set; run the suite to
+> confirm (incl. the 7 new `test_*notif*`/`test_*should_notify*` tests).
