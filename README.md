@@ -190,6 +190,10 @@ Add ideas by appending lines to `ideas.txt` (top idea runs first). Each run:
 | `COPILOT_USAGE_CMD` | _(empty)_ | Shell cmd printing usage JSON (wins over the file) |
 | `COPILOT_BIN` | `copilot` | Copilot CLI used to run an idea |
 | `COPILOT_FLAGS` | `--allow-all-tools` | Extra flags for `copilot -p` |
+| `FALLBACK_ENABLED` | `0` | `1` retries a rate-limited / 5xx primary run on a fallback provider |
+| `FALLBACK_PROVIDER` | `gpt-4o` | Fallback name; `copilot` reuses the Copilot provider, else a generic CLI (see `FALLBACK_BIN`) |
+| `FALLBACK_BIN` | _(empty)_ | CLI invoked as `<bin> -p <prompt> <flags>` (e.g. a GPT-4o/OpenAI wrapper) |
+| `FALLBACK_FLAGS` | _(empty)_ | Extra flags appended to the fallback CLI |
 | `WEBHOOK_URL` | _(empty)_ | POST a JSON run-completion payload here; a `hooks.slack.com` / `discord.com/api/webhooks` URL gets a Slack / Discord message instead |
 | `WEBHOOK_NOTIFY_ON` | `all` | Statuses to notify on (comma list, prefix-matched) or `all` |
 | `WEBHOOK_TIMEOUT` | `10` | Webhook POST timeout (seconds) |

@@ -71,6 +71,18 @@ Copilot provider (all opt-in; ignored unless COPILOT_ENABLED is set):
     COPILOT_BIN         default copilot - Copilot CLI used to run an idea
     COPILOT_FLAGS       default "--allow-all-tools"
 
+Multi-provider fallback (optional; off unless FALLBACK_ENABLED is set):
+    FALLBACK_ENABLED    default 0       - 1 enables retrying a rate-limited or
+                                          server-errored (5xx) primary run on a
+                                          second provider, attributing the run to
+                                          whoever ultimately completes it.
+    FALLBACK_PROVIDER   default gpt-4o  - fallback name. "copilot" reuses the
+                                          Copilot provider; any other value builds
+                                          a generic CLI provider (see FALLBACK_BIN).
+    FALLBACK_BIN        default ""      - CLI invoked as `<bin> -p <prompt> <flags>`
+                                          (e.g. a small GPT-4o/OpenAI wrapper).
+    FALLBACK_FLAGS      default ""      - extra args appended to the fallback CLI.
+
 Keep-awake guard (WSL -> Windows host; no-op off WSL):
     KEEP_AWAKE              default 1   - 0 disables the guard entirely
     KEEP_AWAKE_LEAD_MINUTES default 30  - start holding the host awake this many
@@ -168,6 +180,20 @@ COPILOT_USAGE_FILE = Path(os.getenv("COPILOT_USAGE_FILE", str(BASE_DIR / ".copil
 COPILOT_USAGE_CMD = os.getenv("COPILOT_USAGE_CMD", "").strip()  # optional shell cmd printing usage JSON
 COPILOT_BIN = os.getenv("COPILOT_BIN", "copilot")  # GitHub Copilot CLI binary
 COPILOT_FLAGS = os.getenv("COPILOT_FLAGS", "--allow-all-tools").split()
+
+# ---------- multi-provider fallback (optional; off unless FALLBACK_ENABLED set) ----------
+# A rate-limit or server (5xx) failure on the primary provider is transient and
+# not the idea's fault, so the same idea is retried once on a fallback provider
+# before the normal requeue/give-up handling, and the provider that ultimately
+# completes it is logged. Opt-in and disabled by default, so single-provider
+# behavior is unchanged. The fallback is only ever invoked to *run* an idea (its
+# quota window is never polled), so any CLI that takes `-p <prompt>` works —
+# point FALLBACK_BIN at e.g. a tiny GPT-4o/OpenAI wrapper. FALLBACK_PROVIDER=copilot
+# reuses the already-configured Copilot provider instead.
+FALLBACK_ENABLED = os.getenv("FALLBACK_ENABLED", "0").strip().lower() not in ("0", "", "false", "no")
+FALLBACK_PROVIDER = os.getenv("FALLBACK_PROVIDER", "gpt-4o").strip() or "gpt-4o"
+FALLBACK_BIN = os.getenv("FALLBACK_BIN", "").strip()
+FALLBACK_FLAGS = os.getenv("FALLBACK_FLAGS", "").split()
 
 IDEA_PROMPT = """\
 You are doing opportunistic work on a queued idea while spare Claude Code
@@ -997,6 +1023,13 @@ def slugify(text: str) -> str:
 
 
 LIMIT_PATTERN = re.compile(r"hit your session limit|usage limit reached", re.I)
+# Transient server-side failures (5xx / overloaded). Like a rate limit, these are
+# not the idea's fault and so are eligible to be retried on a fallback provider.
+SERVER_ERROR_PATTERN = re.compile(
+    r"\b(500|502|503|504|520|521|522|523|524|529)\b|"
+    r"internal server error|server error|overloaded|service unavailable|"
+    r"bad gateway|gateway time-?out|api error",
+    re.I)
 COPILOT_LIMIT_PATTERN = re.compile(
     r"quota exceeded|premium request|usage limit|rate limit|insufficient quota", re.I)
 
@@ -1061,19 +1094,57 @@ def provider_by_name(name: str) -> Provider:
     raise SystemExit(f"unknown provider: {name!r} (expected 'claude' or 'copilot')")
 
 
-def run_idea(provider: Provider, idea: str, time_budget_s: int) -> str:
+def fallback_provider(primary: "Provider") -> "Provider | None":
+    """The provider to retry an idea on when `primary` fails with a rate limit or
+    a server (5xx) error, or None when fallback is disabled / unconfigured / would
+    just re-run the same provider.
+
+    FALLBACK_PROVIDER="copilot" reuses the Copilot provider; any other value builds
+    a generic CLI provider from FALLBACK_BIN/FALLBACK_FLAGS. The window/threshold
+    fields are inert here — a fallback is only ever invoked to run an idea, never
+    polled for a quota window.
+    """
+    if not FALLBACK_ENABLED:
+        return None
+    if FALLBACK_PROVIDER == "copilot":
+        fb = COPILOT_PROVIDER
+    elif FALLBACK_BIN:
+        name = FALLBACK_PROVIDER
+        fb = Provider(
+            name=name, label=f"Fallback ({name})",
+            output_name=f"{slugify(name)}_output.md", error_name=f"{slugify(name)}_error.log",
+            limit_pattern=re.compile(f"{LIMIT_PATTERN.pattern}|{COPILOT_LIMIT_PATTERN.pattern}", re.I),
+            threshold_minutes=THRESHOLD_MINUTES, max_usage_percent=MAX_USAGE_PERCENT,
+            backoff_file=BASE_DIR / f".limit_backoff_{slugify(name)}",
+            get_window=lambda: (None, None, None),
+            build_cmd=lambda idea: [find_tool(FALLBACK_BIN), "-p",
+                                    IDEA_PROMPT.format(idea=idea), *FALLBACK_FLAGS],
+            reset_of=lambda meta: None,
+        )
+    else:
+        return None
+    return None if fb.name == primary.name else fb
+
+
+def _make_run_dir(idea: str) -> Path:
+    """Create and return a unique run directory for one idea."""
     base = RUNS_DIR / f"{dt.datetime.now():%Y%m%d-%H%M%S}-{slugify(idea)}"
     # Under MAX_PARALLEL_IDEAS>1 two runs can share a second (and slug); keep dirs unique.
     run_dir, suffix = base, 1
     while True:
         try:
             run_dir.mkdir(parents=True)
-            break
+            return run_dir
         except FileExistsError:
             suffix += 1
             run_dir = base.with_name(f"{base.name}-{suffix}")
-    log(f"[{provider.name}] Running idea in {run_dir.name} (budget {time_budget_s}s): {idea}")
 
+
+def _execute_run(provider: Provider, idea: str, run_dir: Path, time_budget_s: int) -> "tuple[str, str]":
+    """Run one idea on one provider in run_dir; write its transcript (and stderr on
+    failure). Returns (raw_status, combined_output) where raw_status is one of
+    'ok', 'limit-requeued', 'timeout', or 'exit-N' — requeue/retry/fallback
+    bookkeeping is the caller's job."""
     cmd = provider.build_cmd(idea)
     try:
         result = subprocess.run(
@@ -1081,16 +1152,51 @@ def run_idea(provider: Provider, idea: str, time_budget_s: int) -> str:
             timeout=time_budget_s,
         )
         (run_dir / provider.output_name).write_text(result.stdout)
+        combined = result.stdout + (result.stderr or "")
         if result.returncode != 0:
             (run_dir / provider.error_name).write_text(result.stderr)
-        if result.returncode != 0 and provider.limit_pattern.search(result.stdout + result.stderr):
-            status = "limit-requeued"
-        else:
-            status = "ok" if result.returncode == 0 else f"exit-{result.returncode}"
+        if result.returncode != 0 and provider.limit_pattern.search(combined):
+            return "limit-requeued", combined
+        return ("ok" if result.returncode == 0 else f"exit-{result.returncode}"), combined
     except subprocess.TimeoutExpired as e:
-        (run_dir / provider.output_name).write_text(
-            (e.stdout or b"").decode() if isinstance(e.stdout, bytes) else (e.stdout or ""))
-        status = "timeout"
+        out = (e.stdout or b"").decode() if isinstance(e.stdout, bytes) else (e.stdout or "")
+        (run_dir / provider.output_name).write_text(out)
+        return "timeout", out
+
+
+def _is_fallback_failure(status: str, combined: str) -> bool:
+    """Whether a run outcome warrants trying the fallback provider: a rate limit
+    or a server-side (5xx / overloaded) error. Timeouts and ordinary nonzero
+    exits are the idea's own problem and stay on the normal path."""
+    if status.startswith("limit"):
+        return True
+    return status.startswith("exit-") and bool(SERVER_ERROR_PATTERN.search(combined))
+
+
+def run_idea(provider: Provider, idea: str, time_budget_s: int, _is_fallback: bool = False) -> str:
+    run_dir = _make_run_dir(idea)
+    log(f"[{provider.name}] Running idea in {run_dir.name} (budget {time_budget_s}s): {idea}")
+    status, combined = _execute_run(provider, idea, run_dir, time_budget_s)
+
+    # Multi-provider fallback: a rate-limit or server (5xx) failure on the primary
+    # is transient and not the idea's fault. Retry once on the configured fallback
+    # before the normal requeue/give-up handling, attributing the run to whoever
+    # ultimately completes it. _is_fallback guards against infinite recursion.
+    if not _is_fallback and _is_fallback_failure(status, combined):
+        fb = fallback_provider(provider)
+        if fb is not None:
+            log(f"[{provider.name}] Run failed ({status}); retrying idea on fallback '{fb.name}'.")
+            fb_dir = _make_run_dir(idea)
+            fb_status, _ = _execute_run(fb, idea, fb_dir, time_budget_s)
+            if fb_status == "ok":
+                clear_retry(idea)
+                mark_done(idea, "ok", fb_dir)
+                notify_run_complete(fb.name, idea, "ok", fb_dir)
+                log(f"[{fb.name}] Idea completed by fallback provider "
+                    f"after [{provider.name}] failed ({status}) -> {fb_dir.name}")
+                return "ok"
+            log(f"[{fb.name}] Fallback also failed ({fb_status}); "
+                f"falling back to primary handling for [{provider.name}] {status}.")
 
     if status == "limit-requeued":
         requeue_idea(idea)  # not the idea's fault; retry as soon as the window allows

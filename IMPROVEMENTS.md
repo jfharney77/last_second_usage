@@ -482,3 +482,67 @@ behavior is byte-for-byte unchanged).
 > running Python/pytest here, so the change was verified by inspection against
 > the existing tests (default `MAX_PARALLEL_IDEAS=1` keeps `plan_provider`
 > output identical). Run `python -m pytest -q` to confirm.
+
+## [Robustness] Multi-provider fallback — retry a failed run on a second provider
+
+When the primary provider (Claude) dies mid-run with a **rate limit** or a
+**server-side (5xx / overloaded) error** — both transient and not the idea's
+fault — the same idea is automatically retried once on a **fallback provider**
+(e.g. a GPT-4o CLI wrapper, or the existing Copilot provider). The run is then
+attributed to whichever provider ultimately completed it. Opt-in and **off by
+default**, so single-provider behavior is byte-for-byte unchanged.
+
+### What changed
+
+**`last_second.py`**
+
+- New opt-in config (module docstring + constants): `FALLBACK_ENABLED` (default
+  `0`), `FALLBACK_PROVIDER` (default `gpt-4o`; the special value `copilot`
+  reuses the already-configured Copilot provider), `FALLBACK_BIN` (a CLI invoked
+  as `<bin> -p <prompt> <flags>`, e.g. a small GPT-4o/OpenAI wrapper), and
+  `FALLBACK_FLAGS`.
+- New `SERVER_ERROR_PATTERN` (5xx codes incl. Anthropic's `529 Overloaded`,
+  plus "internal server error / overloaded / service unavailable / bad gateway /
+  gateway timeout / api error") alongside the existing rate-limit `LIMIT_PATTERN`.
+- New `fallback_provider(primary)` resolver: returns the configured fallback
+  `Provider` (Copilot alias or a generic CLI provider built from `FALLBACK_*`),
+  or `None` when disabled, unconfigured, or when it would just re-run the same
+  provider that failed. Its quota-window fields are inert — a fallback is only
+  ever invoked to *run* an idea, never polled for a window.
+- `run_idea()` refactored: the subprocess execution + transcript writing is now
+  a reusable `_execute_run()` returning `(raw_status, combined_output)`, and the
+  unique-run-dir logic is `_make_run_dir()`. `run_idea()` orchestrates: on a
+  fallback-eligible failure (`_is_fallback_failure()` — a rate limit or a 5xx),
+  it runs the idea once on the fallback; if that succeeds it marks the idea
+  `ok`, notifies, and **logs the completing provider + its run dir**. The run
+  dir holds the fallback's own transcript (e.g. `gpt-4o_output.md`), so the
+  webapp/run-dir provider attribution works automatically. A `_is_fallback`
+  guard prevents recursion.
+- If the fallback also fails (or none is configured), the original primary
+  handling is preserved exactly — rate limits requeue, other exits stay
+  terminal — so the failure path is unchanged when fallback can't help.
+
+### Behavior / compatibility
+
+- Default unchanged: with `FALLBACK_ENABLED=0`, `run_idea()` behaves exactly as
+  before (only an internal refactor into `_execute_run`/`_make_run_dir`).
+- The done-file status for a fallback-completed run stays exactly `ok`, so all
+  existing analytics/webapp success-rate counters keep working untouched;
+  provider attribution comes from the log line, the webhook notification's
+  `provider` field, and the run dir's transcript filename.
+- Enable with, e.g.: `FALLBACK_ENABLED=1 FALLBACK_PROVIDER=copilot`, or
+  `FALLBACK_ENABLED=1 FALLBACK_BIN=./gpt4o-cli FALLBACK_FLAGS="--yes"`.
+
+### Tests
+
+- Added `test_last_second.py` coverage: `_is_fallback_failure` (limit + 5xx
+  match, plain failures/timeouts excluded), `fallback_provider` (disabled by
+  default, `copilot` alias, generic-CLI `build_cmd`, never re-runs the same
+  provider), and three `run_idea` end-to-end cases (5xx → fallback completes and
+  is attributed; disabled → no fallback; fallback also fails → primary requeue
+  handling preserved).
+
+> Note: as with the prior entries, the environment's permission policy blocked
+> running Python/pytest here, so the change was verified by inspection. The
+> fallback path is fully gated behind `FALLBACK_ENABLED` (default off), so the
+> existing suite is unaffected. Run `python -m pytest -q` to confirm.

@@ -639,6 +639,113 @@ def test_notify_skipped_for_unmatched_status(monkeypatch, tmp_path):
     assert ls.notify_run_complete("claude", "idea", "exit-1", tmp_path / "run") is False
 
 
+# ---------- multi-provider fallback ----------
+
+def test_is_fallback_failure_matches_limit_and_5xx():
+    # Rate limit -> retry on fallback.
+    assert ls._is_fallback_failure("limit-requeued", "hit your session limit")
+    # Server-side error in a nonzero exit -> retry on fallback.
+    assert ls._is_fallback_failure("exit-1", "API error 529: Overloaded")
+    assert ls._is_fallback_failure("exit-2", "500 Internal Server Error")
+    # Plain failures / timeouts are the idea's own problem -> no fallback.
+    assert not ls._is_fallback_failure("exit-1", "SyntaxError: bad code")
+    assert not ls._is_fallback_failure("timeout", "")
+    assert not ls._is_fallback_failure("ok", "")
+
+
+def test_fallback_provider_disabled_by_default(monkeypatch):
+    monkeypatch.setattr(ls, "FALLBACK_ENABLED", False)
+    assert ls.fallback_provider(ls.CLAUDE_PROVIDER) is None
+
+
+def test_fallback_provider_copilot_alias(monkeypatch):
+    monkeypatch.setattr(ls, "FALLBACK_ENABLED", True)
+    monkeypatch.setattr(ls, "FALLBACK_PROVIDER", "copilot")
+    fb = ls.fallback_provider(ls.CLAUDE_PROVIDER)
+    assert fb is ls.COPILOT_PROVIDER
+    # Never falls back to the same provider that just failed.
+    assert ls.fallback_provider(ls.COPILOT_PROVIDER) is None
+
+
+def test_fallback_provider_generic_cli(monkeypatch):
+    monkeypatch.setattr(ls, "FALLBACK_ENABLED", True)
+    monkeypatch.setattr(ls, "FALLBACK_PROVIDER", "gpt-4o")
+    monkeypatch.setattr(ls, "FALLBACK_BIN", "my-gpt")
+    monkeypatch.setattr(ls, "FALLBACK_FLAGS", ["--yes"])
+    monkeypatch.setattr(ls, "find_tool", lambda name: f"/bin/{name}")
+    fb = ls.fallback_provider(ls.CLAUDE_PROVIDER)
+    assert fb is not None and fb.name == "gpt-4o"
+    assert fb.build_cmd("do X") == ["/bin/my-gpt", "-p", ls.IDEA_PROMPT.format(idea="do X"), "--yes"]
+    # Generic fallback needs a binary; without one it is unconfigured.
+    monkeypatch.setattr(ls, "FALLBACK_BIN", "")
+    assert ls.fallback_provider(ls.CLAUDE_PROVIDER) is None
+
+
+@pytest.fixture
+def run_idea_env(monkeypatch, tmp_path):
+    """Wire run_idea's on-disk state into a temp dir and stub tool lookup."""
+    monkeypatch.setattr(ls, "RUNS_DIR", tmp_path / "runs")
+    monkeypatch.setattr(ls, "DONE_FILE", tmp_path / "ideas_done.txt")
+    monkeypatch.setattr(ls, "IDEAS_FILE", tmp_path / "ideas.txt")
+    monkeypatch.setattr(ls, "RETRIES_FILE", tmp_path / ".idea_retries.json")
+    monkeypatch.setattr(ls, "WEBHOOK_URL", "")  # no real notifications
+    monkeypatch.setattr(ls, "find_tool", lambda name: name)
+    return tmp_path
+
+
+def test_run_idea_falls_back_on_server_error(run_idea_env, monkeypatch):
+    monkeypatch.setattr(ls, "FALLBACK_ENABLED", True)
+    monkeypatch.setattr(ls, "FALLBACK_PROVIDER", "copilot")
+
+    def fake_run(cmd, **kwargs):
+        if "claude" in cmd[0]:                       # primary fails with a 5xx
+            return _proc(stdout="API error 529 Overloaded", returncode=1)
+        return _proc(stdout="done", returncode=0)    # fallback succeeds
+
+    monkeypatch.setattr(ls.subprocess, "run", fake_run)
+    status = ls.run_idea(ls.CLAUDE_PROVIDER, "ship a feature", 30)
+
+    assert status == "ok"
+    done = (run_idea_env / "ideas_done.txt").read_text()
+    assert "[ok]" in done
+    # The completing run dir holds the fallback (copilot) transcript, attributing it.
+    last_dir = done.strip().split("-> ")[-1].strip()
+    assert (run_idea_env / "runs" / last_dir / ls.COPILOT_PROVIDER.output_name).exists()
+
+
+def test_run_idea_no_fallback_when_disabled(run_idea_env, monkeypatch):
+    monkeypatch.setattr(ls, "FALLBACK_ENABLED", False)
+    calls = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append(cmd[0])
+        return _proc(stdout="API error 500", returncode=1)
+
+    monkeypatch.setattr(ls.subprocess, "run", fake_run)
+    status = ls.run_idea(ls.CLAUDE_PROVIDER, "ship a feature", 30)
+
+    assert status == "exit-1"                 # normal handling, no fallback
+    assert all("claude" in c for c in calls)  # fallback provider never invoked
+
+
+def test_run_idea_fallback_failure_keeps_primary_handling(run_idea_env, monkeypatch):
+    monkeypatch.setattr(ls, "FALLBACK_ENABLED", True)
+    monkeypatch.setattr(ls, "FALLBACK_PROVIDER", "copilot")
+
+    def fake_run(cmd, **kwargs):
+        if "claude" in cmd[0]:  # primary hits a rate limit -> requeue path
+            return _proc(stdout="hit your session limit", returncode=1)
+        return _proc(stdout="boom", returncode=1)  # fallback also fails
+
+    monkeypatch.setattr(ls.subprocess, "run", fake_run)
+    requeued = []
+    monkeypatch.setattr(ls, "requeue_idea", lambda idea: requeued.append(idea))
+    status = ls.run_idea(ls.CLAUDE_PROVIDER, "ship a feature", 30)
+
+    assert status == "limit-requeued"      # primary handling preserved
+    assert requeued == ["ship a feature"]  # idea requeued for next window
+
+
 # ---------- analytics / stats ----------
 
 def _write_done(path, lines):
