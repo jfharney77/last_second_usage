@@ -331,3 +331,12 @@
 2026-06-22 10:35 [ok] For the stock-agents project: [Performance] Anthropic prompt caching — Cache static prefixes for ~10% cost reduction. -> masterloop (opus)
 2026-06-22 10:36 [ok] For the stock-agents project: [Polish] Colorized section banners — Each agent stage in distinct color. -> masterloop (sonnet)
 2026-06-22 10:36 [ok] For the sim_digrading project: [New capability] Built-in MAST failure detector/scorer — LLM annotator scores against ground truth. -> masterloop (opus)
+2026-06-22 10:38 [ok] For the last_second_usage project: [New capability] Smart retry with backoff — Auto-retry failed ideas with exponential backoff. -> masterloop (opus)
+2026-06-22 10:39 [ok] For the stock-agents project: [Polish] Portfolio tracking mode — Monitor multiple companies over time. -> masterloop (sonnet)
+2026-06-22 10:39 [ok] For the mockups project: [Performance] Lazy-load images — Defer off-screen image loading. -> masterloop (opus)
+2026-06-22 10:42 [ok] For the mockups project: [Polish] Print-ready comparison sheets — Generate a side-by-side PDF view for design reviews. -> masterloop (sonnet)
+2026-06-22 10:42 [ok] For the stock-agents project: [Polish] Confidence scoring — Show certainty levels per recommendation. -> masterloop (sonnet)
+2026-06-22 10:42 [ok] For the sim_digrading project: [Performance] Short-circuit corrupted agents — Cap max_tokens for known failure modes. -> masterloop (opus)
+2026-06-22 10:44 [ok] For the sim_digrading project: [Polish] Color-tag injection ground-truth report — Red/green with ✓/✗ glyphs. -> masterloop (sonnet)
+2026-06-22 10:44 [ok] For the sim_digrading project: [Dev ergo] `--list-modes` flag — Print all MAST modes without opening source. -> masterloop (sonnet)
+2026-06-22 00:00 [ok] For the last_second_usage project: [Polish] Idea execution replay video — Record screencast of each idea run. -> in-place

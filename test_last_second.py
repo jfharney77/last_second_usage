@@ -1421,3 +1421,148 @@ def test_process_provider_skips_when_paused(mock_ccusage, state_files, monkeypat
     # Queue must be untouched
     assert state_files["IDEAS_FILE"].read_text() == "Some idea\n"
     assert ls.pending_ideas() == ["A", "B"]
+
+
+# ---------- replay recording (_write_cast_file / _execute_run_recorded) ----------
+
+import io as _io
+import subprocess as _subprocess
+
+
+class _FakePopen:
+    """Minimal subprocess.Popen stand-in for testing _execute_run_recorded."""
+    def __init__(self, stdout="", stderr="", returncode=0, do_timeout=False):
+        self.stdout = _io.StringIO(stdout)
+        self.stderr = _io.StringIO(stderr)
+        self.returncode = None if do_timeout else returncode
+        self._do_timeout = do_timeout
+
+    def wait(self, timeout=None):
+        if self._do_timeout:
+            raise _subprocess.TimeoutExpired(cmd=[], timeout=timeout or 1)
+        self.returncode = self.returncode if self.returncode is not None else 0
+        return self.returncode
+
+    def kill(self):
+        self.returncode = -9
+
+
+def test_write_cast_file_valid_asciinema_format(tmp_path):
+    """_write_cast_file produces a well-formed asciinema v2 cast."""
+    path = tmp_path / "test.cast"
+    events = [(0.0, "hello "), (1.5, "world\n")]
+    ls._write_cast_file(path, "my idea", start_wall=1718000000.0, events=events)
+
+    lines = path.read_text().splitlines()
+    header = json.loads(lines[0])
+    assert header["version"] == 2
+    assert header["width"] == 220
+    assert header["height"] == 50
+    assert header["timestamp"] == 1718000000
+    assert "my idea" in header["title"]
+
+    ev0 = json.loads(lines[1])
+    assert ev0 == [0.0, "o", "hello "]
+    ev1 = json.loads(lines[2])
+    assert ev1[0] == pytest.approx(1.5, abs=1e-4)
+    assert ev1[1] == "o"
+    assert ev1[2] == "world\n"
+
+
+def test_write_cast_file_tolerates_empty_events(tmp_path):
+    """A cast with no events writes a valid single-line header."""
+    path = tmp_path / "empty.cast"
+    ls._write_cast_file(path, "empty idea", start_wall=0.0, events=[])
+    lines = [l for l in path.read_text().splitlines() if l]
+    assert len(lines) == 1
+    header = json.loads(lines[0])
+    assert header["version"] == 2
+
+
+def test_execute_run_recorded_creates_cast_on_success(run_idea_env, monkeypatch):
+    """A successful recorded run writes replay.cast alongside the transcript."""
+    monkeypatch.setattr(ls, "RECORD_REPLAY", True)
+
+    def fake_popen(cmd, **kwargs):
+        return _FakePopen(stdout="great output\n", stderr="", returncode=0)
+
+    monkeypatch.setattr(ls.subprocess, "Popen", fake_popen)
+    run_dir = ls._make_run_dir("test idea")
+    status, combined = ls._execute_run(ls.CLAUDE_PROVIDER, "test idea", run_dir, 30)
+
+    assert status == "ok"
+    assert (run_dir / "replay.cast").exists()
+    cast_lines = (run_dir / "replay.cast").read_text().splitlines()
+    header = json.loads(cast_lines[0])
+    assert header["version"] == 2
+    assert "test idea" in header["title"]
+    # Transcript still written alongside cast
+    assert (run_dir / ls.CLAUDE_PROVIDER.output_name).exists()
+
+
+def test_execute_run_recorded_returns_timeout(run_idea_env, monkeypatch):
+    """A timed-out recorded run returns 'timeout' and still writes a cast."""
+    monkeypatch.setattr(ls, "RECORD_REPLAY", True)
+
+    def fake_popen(cmd, **kwargs):
+        return _FakePopen(stdout="partial\n", do_timeout=True)
+
+    monkeypatch.setattr(ls.subprocess, "Popen", fake_popen)
+    run_dir = ls._make_run_dir("slow idea")
+    status, _ = ls._execute_run(ls.CLAUDE_PROVIDER, "slow idea", run_dir, 1)
+
+    assert status == "timeout"
+    assert (run_dir / "replay.cast").exists()
+
+
+def test_execute_run_recorded_detects_limit_hit(run_idea_env, monkeypatch):
+    """A limit-hit failure in recording mode routes to 'limit-requeued'."""
+    monkeypatch.setattr(ls, "RECORD_REPLAY", True)
+
+    def fake_popen(cmd, **kwargs):
+        return _FakePopen(
+            stdout="hit your session limit", stderr="", returncode=1)
+
+    monkeypatch.setattr(ls.subprocess, "Popen", fake_popen)
+    run_dir = ls._make_run_dir("limit idea")
+    status, _ = ls._execute_run(ls.CLAUDE_PROVIDER, "limit idea", run_dir, 30)
+
+    assert status == "limit-requeued"
+
+
+def test_execute_run_bypasses_recording_when_disabled(run_idea_env, monkeypatch):
+    """With RECORD_REPLAY=False, _execute_run uses subprocess.run, not Popen."""
+    monkeypatch.setattr(ls, "RECORD_REPLAY", False)
+    popen_called = []
+
+    def fake_popen(*args, **kwargs):
+        popen_called.append(True)
+        return _FakePopen()
+
+    monkeypatch.setattr(ls.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(ls.subprocess, "run",
+                        lambda *a, **kw: _proc(stdout="done", returncode=0))
+
+    run_dir = ls._make_run_dir("normal idea")
+    status, _ = ls._execute_run(ls.CLAUDE_PROVIDER, "normal idea", run_dir, 30)
+
+    assert status == "ok"
+    assert not popen_called  # Popen never invoked when recording is off
+
+
+def test_execute_run_recorded_fallback_on_popen_error(run_idea_env, monkeypatch):
+    """If Popen raises, _execute_run_recorded falls back to _execute_run gracefully."""
+    monkeypatch.setattr(ls, "RECORD_REPLAY", True)
+
+    def bad_popen(cmd, **kwargs):
+        raise OSError("fake Popen failure")
+
+    monkeypatch.setattr(ls.subprocess, "Popen", bad_popen)
+    # The fallback _execute_run uses subprocess.run
+    monkeypatch.setattr(ls.subprocess, "run",
+                        lambda *a, **kw: _proc(stdout="recovered", returncode=0))
+
+    run_dir = ls._make_run_dir("risky idea")
+    status, _ = ls._execute_run(ls.CLAUDE_PROVIDER, "risky idea", run_dir, 30)
+
+    assert status == "ok"  # fallback succeeded

@@ -107,6 +107,14 @@ Desktop toast notifications (optional; on by default):
                                       PowerShell WinRT toast (WSL/Windows), or
                                       osascript (macOS), whichever is found first.
 
+Screencast replay recording (optional; off by default):
+    RECORD_REPLAY      default 0    - 1 streams each idea run and saves its output as
+                                      a replay.cast (asciinema v2 format) inside the
+                                      run directory. Play back with:
+                                        asciinema play runs/<dir>/replay.cast
+                                      No external tools required to record; asciinema
+                                      is only needed for playback.
+
 Discord control bot (optional; off unless DISCORD_BOT_TOKEN is set; `discord` cmd):
     DISCORD_BOT_TOKEN     default ""  - bot token; enables the `discord` command.
                                         Needs the `discord.py` package installed.
@@ -219,6 +227,7 @@ WEBHOOK_URL = os.getenv("WEBHOOK_URL", "").strip()
 WEBHOOK_TIMEOUT = int(os.getenv("WEBHOOK_TIMEOUT", "10"))
 WEBHOOK_NOTIFY_ON = os.getenv("WEBHOOK_NOTIFY_ON", "all").strip()
 DESKTOP_NOTIFY = os.getenv("DESKTOP_NOTIFY", "1").strip().lower() not in ("0", "", "false", "no")
+RECORD_REPLAY = os.getenv("RECORD_REPLAY", "0").strip().lower() not in ("0", "", "false", "no")
 
 # ---------- Datadog metrics export (optional; off unless DATADOG_API_KEY set) ----------
 # When a Datadog API key is configured, token-usage and run/idea metrics are
@@ -1661,11 +1670,32 @@ def _make_run_dir(idea: str) -> Path:
             run_dir = base.with_name(f"{base.name}-{suffix}")
 
 
-def _execute_run(provider: Provider, idea: str, run_dir: Path, time_budget_s: int) -> "tuple[str, str]":
-    """Run one idea on one provider in run_dir; write its transcript (and stderr on
-    failure). Returns (raw_status, combined_output) where raw_status is one of
-    'ok', 'limit-requeued', 'timeout', or 'exit-N' — requeue/retry/fallback
-    bookkeeping is the caller's job."""
+def _write_cast_file(path: Path, idea: str, start_wall: float,
+                      events: "list[tuple[float, str]]") -> None:
+    """Write an asciinema v2 .cast file from (elapsed_seconds, text) events.
+
+    Format spec: first line is a JSON header; each subsequent line is a JSON
+    array [elapsed, "o", text]. No external tools needed to write; playback
+    requires `asciinema play <file>`.
+    """
+    try:
+        header = json.dumps({
+            "version": 2, "width": 220, "height": 50,
+            "timestamp": int(start_wall),
+            "title": idea[:200],
+        })
+        lines = [header]
+        for elapsed, text in events:
+            lines.append(json.dumps([round(elapsed, 6), "o", text]))
+        path.write_text("\n".join(lines) + "\n")
+    except OSError as e:
+        log(f"Failed to write cast file {path}: {e}")
+
+
+def _execute_run_standard(provider: Provider, idea: str, run_dir: Path,
+                           time_budget_s: int) -> "tuple[str, str]":
+    """Core subprocess.run-based runner. No recording — used directly when
+    RECORD_REPLAY is off and as the fallback inside _execute_run_recorded."""
     cmd = provider.build_cmd(idea)
     try:
         result = subprocess.run(
@@ -1683,6 +1713,86 @@ def _execute_run(provider: Provider, idea: str, run_dir: Path, time_budget_s: in
         out = (e.stdout or b"").decode() if isinstance(e.stdout, bytes) else (e.stdout or "")
         (run_dir / provider.output_name).write_text(out)
         return "timeout", out
+
+
+def _execute_run_recorded(provider: Provider, idea: str, run_dir: Path,
+                           time_budget_s: int) -> "tuple[str, str]":
+    """Like _execute_run_standard but streams subprocess output to a replay.cast file.
+
+    Uses two reader threads (one per stream) so stdout and stderr are drained
+    concurrently without blocking the main thread. Falls back to
+    _execute_run_standard on any unexpected error so a recording failure never
+    kills a run and never recurses back into itself.
+    """
+    cmd = provider.build_cmd(idea)
+    start_wall = time.time()
+    start_mono = time.monotonic()
+    stdout_chunks: list[str] = []
+    stderr_chunks: list[str] = []
+    cast_events: list[tuple[float, str]] = []
+    cast_lock = threading.Lock()
+
+    def _drain(stream, chunks: list, record: bool) -> None:
+        for chunk in iter(lambda: stream.read(512), ""):
+            chunks.append(chunk)
+            if record and chunk:
+                with cast_lock:
+                    cast_events.append((time.monotonic() - start_mono, chunk))
+
+    try:
+        proc = subprocess.Popen(
+            cmd, cwd=run_dir,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True,
+        )
+        t_out = threading.Thread(target=_drain, args=(proc.stdout, stdout_chunks, True), daemon=True)
+        t_err = threading.Thread(target=_drain, args=(proc.stderr, stderr_chunks, False), daemon=True)
+        t_out.start()
+        t_err.start()
+
+        timed_out = False
+        try:
+            proc.wait(timeout=time_budget_s)
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            proc.kill()
+        finally:
+            t_out.join(timeout=10)
+            t_err.join(timeout=10)
+
+        stdout_out = "".join(stdout_chunks)
+        stderr_out = "".join(stderr_chunks)
+        _write_cast_file(run_dir / "replay.cast", idea, start_wall, cast_events)
+        (run_dir / provider.output_name).write_text(stdout_out)
+
+        if timed_out:
+            return "timeout", stdout_out
+
+        combined = stdout_out + stderr_out
+        if proc.returncode != 0:
+            (run_dir / provider.error_name).write_text(stderr_out)
+        if proc.returncode != 0 and provider.limit_pattern.search(combined):
+            return "limit-requeued", combined
+        return ("ok" if proc.returncode == 0 else f"exit-{proc.returncode}"), combined
+
+    except Exception as e:
+        log(f"[{provider.name}] Replay recording error ({e}); falling back to standard run.")
+        # Call _execute_run_standard directly to avoid re-entering this function.
+        return _execute_run_standard(provider, idea, run_dir, time_budget_s)
+
+
+def _execute_run(provider: Provider, idea: str, run_dir: Path, time_budget_s: int) -> "tuple[str, str]":
+    """Run one idea on one provider in run_dir; write its transcript (and stderr on
+    failure). Returns (raw_status, combined_output) where raw_status is one of
+    'ok', 'limit-requeued', 'timeout', or 'exit-N' — requeue/retry/fallback
+    bookkeeping is the caller's job.
+
+    When RECORD_REPLAY is enabled, delegates to _execute_run_recorded which streams
+    output and saves a replay.cast (asciinema v2) alongside the transcript.
+    """
+    if RECORD_REPLAY:
+        return _execute_run_recorded(provider, idea, run_dir, time_budget_s)
+    return _execute_run_standard(provider, idea, run_dir, time_budget_s)
 
 
 def _is_fallback_failure(status: str, combined: str) -> bool:

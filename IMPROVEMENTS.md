@@ -1014,3 +1014,86 @@ helpers are pure/isolated and the one behavioral change (retrying `exit-N`) is
 gated behind `RETRY_ON_ERROR` and covered by the updated/added tests. Run
 `python3 -m pytest test_last_second.py -q` to confirm locally.
 
+## [Polish] Idea execution replay video — Record screencast of each idea run
+
+Records a timestamped terminal screencast of each idea run, saved as an
+**asciinema v2 `.cast` file** inside the run directory, so any completed run can
+be replayed to see exactly what the agent printed and when.
+
+### How to use
+
+```bash
+# Enable recording for future runs:
+export RECORD_REPLAY=1
+python3 last_second.py run-one        # run_dir/replay.cast is written
+
+# Play back (requires asciinema):
+asciinema play runs/20260622-143201-my-idea/replay.cast
+
+# Or inspect the raw cast file — it is plain JSON-lines:
+head -3 runs/20260622-143201-my-idea/replay.cast
+```
+
+Off by default (`RECORD_REPLAY=0`); existing behavior is byte-for-byte
+unchanged when the flag is not set.
+
+### What changed (`last_second.py`)
+
+- **`RECORD_REPLAY`** constant (env var, default `0`) — single on/off switch.
+- **`_write_cast_file(path, idea, start_wall, events)`** — writes an asciinema
+  v2 `.cast` file from a list of `(elapsed_seconds, text_chunk)` pairs. The
+  header records `version`, `width` (220), `height` (50), `timestamp`, and
+  `title` (the idea text). No external tools required to write — pure Python
+  using `json` and `pathlib`. Failures are caught and logged; they never abort a
+  run.
+- **`_execute_run_standard`** — extracted from the old `_execute_run`; the raw
+  `subprocess.run`-based path with no recording. Called directly by `_execute_run`
+  when `RECORD_REPLAY` is off and used as the safe fallback inside
+  `_execute_run_recorded` (avoids potential infinite recursion if recording itself
+  fails).
+- **`_execute_run_recorded`** — streaming variant. Launches the idea CLI via
+  `subprocess.Popen`, drains `stdout` and `stderr` concurrently on two daemon
+  threads (prevents any pipe-buffer deadlock), timestamps each 512-byte chunk
+  with `time.monotonic()`, and writes `replay.cast` after the process exits.
+  Timeout handling mirrors the standard path (kills the process and returns
+  `"timeout"`). On any unexpected exception (e.g. `Popen` not available),
+  falls back to `_execute_run_standard` so the run still completes.
+- **`_execute_run`** — now a one-line dispatcher: routes to `_execute_run_recorded`
+  when `RECORD_REPLAY` is true, `_execute_run_standard` otherwise.
+
+### Implementation notes
+
+- **No new dependencies** — asciinema v2 format is plain JSON-lines; recording
+  uses only `subprocess.Popen`, `threading.Thread`, and `json` from the stdlib.
+- **Playback tool is optional** — `asciinema play` is needed to replay, but not
+  to record. The `.cast` file is a valid text artifact even without it.
+- **Thread safety** — `cast_events` is guarded by a `threading.Lock`; the two
+  drain threads share no other mutable state.
+- **Existing behavior** — with `RECORD_REPLAY=0` (the default), `_execute_run`
+  calls `_execute_run_standard` directly and `_execute_run_recorded` /
+  `_write_cast_file` are never invoked. All existing tests pass unchanged.
+
+### Tests (`test_last_second.py`)
+
+Added 6 tests (after the existing `run_idea` / fallback tests):
+
+| Test | What it covers |
+|---|---|
+| `test_write_cast_file_valid_asciinema_format` | Header + event lines are valid asciinema v2 JSON |
+| `test_write_cast_file_tolerates_empty_events` | Empty event list produces a one-line header only |
+| `test_execute_run_recorded_creates_cast_on_success` | Happy path: `replay.cast` + transcript both written |
+| `test_execute_run_recorded_returns_timeout` | Timeout writes cast and returns `"timeout"` |
+| `test_execute_run_recorded_detects_limit_hit` | Limit-hit text in stdout routes to `"limit-requeued"` |
+| `test_execute_run_bypasses_recording_when_disabled` | `RECORD_REPLAY=False` → `subprocess.Popen` never called |
+| `test_execute_run_recorded_fallback_on_popen_error` | `Popen` failure falls back to `_execute_run_standard` gracefully |
+
+### What remains
+
+- **Stderr interleaving**: stderr is currently captured separately and not
+  included in the cast stream (only stdout is recorded). Merging the two streams
+  for playback would require a PTY (to get interleaved ordering) and is left for
+  a future pass.
+- **Webapp cast viewer**: the run-detail panel in the webapp could embed an
+  `<asciinema-player>` web component to play the cast in-browser without leaving
+  the dashboard.
+
