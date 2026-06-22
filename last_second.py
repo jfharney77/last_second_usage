@@ -92,6 +92,11 @@ IDEA_TIMEOUT = int(os.getenv("IDEA_TIMEOUT", "540"))
 MAX_IDEA_RETRIES = int(os.getenv("MAX_IDEA_RETRIES", "2"))  # timeout requeues before giving up
 REFILL_MINUTES = float(os.getenv("REFILL_MINUTES", "60"))  # auto-pull a suggestion when idle queue & <= this many min left
 CHECK_INTERVAL = int(os.getenv("CHECK_INTERVAL", "60"))
+# How long an auto-derived TOKEN_LIMIT (the peak of completed blocks) may be
+# reused before recomputing it across the full ccusage history. The peak is
+# monotonic and only nudges up when a fresh block exceeds the prior record, so
+# a few minutes of staleness is harmless and saves scanning ~30+ blocks each poll.
+AUTO_LIMIT_TTL = int(os.getenv("AUTO_LIMIT_TTL", "600"))
 CLAUDE_FLAGS = os.getenv("CLAUDE_FLAGS", "--permission-mode acceptEdits").split()
 
 # ---------- Copilot provider (optional second service) ----------
@@ -204,6 +209,35 @@ def _fetch_blocks() -> "list | None":
     return blocks
 
 
+def _cached_auto_limit() -> "float | None":
+    """Return a recently-cached auto TOKEN_LIMIT, or None if absent/stale.
+
+    The auto limit is the peak ``totalTokens`` across completed blocks — a
+    value that only ever ratchets upward as new blocks finish. Re-deriving it
+    by scanning every block on each poll is wasteful, so within AUTO_LIMIT_TTL
+    we reuse the value persisted to TOKEN_CACHE_FILE. Only caches written in
+    auto mode qualify, so a stale fixed TOKEN_LIMIT can never leak through.
+    """
+    if AUTO_LIMIT_TTL <= 0:
+        return None
+    try:
+        data = json.loads(TOKEN_CACHE_FILE.read_text())
+    except (ValueError, OSError):
+        return None
+    if data.get("limit_source") != "auto":
+        return None
+    cached_at = _parse_iso(data.get("cached_at"))
+    if not cached_at:
+        return None
+    age = (dt.datetime.now(dt.timezone.utc) - cached_at).total_seconds()
+    if age > AUTO_LIMIT_TTL:
+        return None
+    limit = data.get("limit")
+    if isinstance(limit, (int, float)) and not isinstance(limit, bool) and limit > 0:
+        return float(limit)
+    return None
+
+
 def get_window():
     """Return (minutes_left, percent_used, block) for the active 5h block.
 
@@ -239,11 +273,13 @@ def get_window():
         except ValueError:
             limit = 0
     else:
-        past = [b["totalTokens"] for b in blocks
-                if isinstance(b, dict) and not b.get("isActive") and not b.get("isGap")
-                and isinstance(b.get("totalTokens"), (int, float))
-                and not isinstance(b.get("totalTokens"), bool)]
-        limit = max(past) if past else 0
+        limit = _cached_auto_limit()
+        if limit is None:
+            past = [b["totalTokens"] for b in blocks
+                    if isinstance(b, dict) and not b.get("isActive") and not b.get("isGap")
+                    and isinstance(b.get("totalTokens"), (int, float))
+                    and not isinstance(b.get("totalTokens"), bool)]
+            limit = max(past) if past else 0
     # percent is None when the allotment can't be sized (no completed block and
     # TOKEN_LIMIT=auto) — callers must treat that as "unknown", not "0% used".
     percent = (active_tokens / limit * 100) if limit else None
@@ -253,6 +289,7 @@ def get_window():
         try:
             TOKEN_CACHE_FILE.write_text(json.dumps({
                 "limit": limit,
+                "limit_source": "auto" if TOKEN_LIMIT == "auto" else "fixed",
                 "active_tokens": active_tokens,
                 "percent": percent,
                 "cached_at": dt.datetime.now(dt.timezone.utc).isoformat(),

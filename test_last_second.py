@@ -40,13 +40,16 @@ def _past_block(total_tokens, is_gap=False):
 
 
 @pytest.fixture
-def mock_ccusage(monkeypatch):
+def mock_ccusage(monkeypatch, tmp_path):
     """Return a setter that wires get_window to a canned ccusage result.
 
     Pass a payload string (or raise/exit kwargs) to control what the mocked
     `ccusage` call produces. find_tool is stubbed so no PATH lookup happens.
+    TOKEN_CACHE_FILE is redirected into a temp dir so the auto-limit cache one
+    test writes can't leak into the next.
     """
     monkeypatch.setattr(ls, "find_tool", lambda name: name)
+    monkeypatch.setattr(ls, "TOKEN_CACHE_FILE", tmp_path / ".token_cache.json")
 
     def _set(stdout="", stderr="", returncode=0, raises=None):
         def fake_run(*args, **kwargs):
@@ -83,6 +86,32 @@ def test_zero_history_auto_limit_percent_none(mock_ccusage, monkeypatch):
     assert active is not None
     assert percent is None  # cannot size the allotment
     assert minutes_left > 0
+
+
+def test_auto_limit_reused_from_cache(mock_ccusage, monkeypatch):
+    """A fresh auto-mode cache supplies the limit without scanning history."""
+    monkeypatch.setattr(ls, "TOKEN_LIMIT", "auto")
+    monkeypatch.setattr(ls, "AUTO_LIMIT_TTL", 600)
+    # First call has a completed block (10000) -> caches limit=10000.
+    mock_ccusage(stdout=_blocks_payload([_past_block(10000), _active_block(2500)]))
+    _, percent1, _ = ls.get_window()
+    assert percent1 == pytest.approx(25.0)
+    # Second call drops the history; without the cache the limit would be
+    # unsizable (percent None), but the fresh cache keeps it at 10000.
+    mock_ccusage(stdout=_blocks_payload([_active_block(5000)]))
+    _, percent2, _ = ls.get_window()
+    assert percent2 == pytest.approx(50.0)
+
+
+def test_auto_limit_cache_disabled_recomputes(mock_ccusage, monkeypatch):
+    """AUTO_LIMIT_TTL<=0 disables reuse, so a lost history yields percent None."""
+    monkeypatch.setattr(ls, "TOKEN_LIMIT", "auto")
+    monkeypatch.setattr(ls, "AUTO_LIMIT_TTL", 0)
+    mock_ccusage(stdout=_blocks_payload([_past_block(10000), _active_block(2500)]))
+    ls.get_window()
+    mock_ccusage(stdout=_blocks_payload([_active_block(5000)]))
+    _, percent, _ = ls.get_window()
+    assert percent is None
 
 
 def test_malformed_json_does_nothing(mock_ccusage):

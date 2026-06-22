@@ -154,3 +154,45 @@ leaves `ideas.txt` and the done log untouched.
 > required interactive approval that wasn't granted. The new code mirrors the
 > already-tested `process_provider` gating and performs no mutations; run
 > `python3 -m pytest -q` to confirm.
+
+## [Performance] Cache the auto TOKEN_LIMIT to avoid re-scanning ccusage history
+
+### Problem
+
+In `auto` mode, `get_window()` sizes the block allotment by scanning **every**
+block ccusage returns (~30+ on an established install) and taking the peak
+`totalTokens` of the completed ones — on every poll (`watch` runs this each
+`CHECK_INTERVAL`, default 60s, plus every `status`/dashboard read). That peak is
+monotonic: it only ever ratchets up when a freshly-completed block beats the
+prior record, so re-deriving it from the full history each time is wasted work.
+
+### Change
+
+- Added `_cached_auto_limit()` — reuses the auto limit already persisted in
+  `TOKEN_CACHE_FILE` when it is fresh (within `AUTO_LIMIT_TTL`, default 600s),
+  instead of rescanning the block list. The auto branch of `get_window()` now
+  consults it first and only falls back to the full `max(past)` scan on a cache
+  miss (cold start, stale entry, or `AUTO_LIMIT_TTL<=0`).
+- Tagged cache writes with `"limit_source": "auto" | "fixed"` so a cache written
+  while `TOKEN_LIMIT` was pinned to a fixed value can never be reused as an auto
+  limit. Only `auto`-sourced entries qualify for reuse.
+- New env knob `AUTO_LIMIT_TTL` (seconds; `<=0` disables reuse entirely and
+  preserves the original always-recompute behavior).
+
+The active block's `totalTokens` (and therefore `percent`) is still read fresh
+from ccusage on every call — only the *historical peak* is cached, so live usage
+remains accurate; at worst a brand-new record block is reflected up to
+`AUTO_LIMIT_TTL` late, which only nudges the denominator and self-heals.
+
+### Tests
+
+- `mock_ccusage` now redirects `TOKEN_CACHE_FILE` into a tmp dir so the new
+  cross-call cache can't leak between tests.
+- Added `test_auto_limit_reused_from_cache` (a fresh cache supplies the limit
+  after the history is dropped) and `test_auto_limit_cache_disabled_recomputes`
+  (`AUTO_LIMIT_TTL=0` falls back to recompute → percent `None`).
+
+> Note: `python3 -m pytest -q` could not be executed in this session because
+> Python invocation required interactive approval that wasn't granted. The
+> change is additive and falls back to the original code path on any cache miss;
+> run `python3 -m pytest -q` to confirm the suite (incl. the two new tests).
