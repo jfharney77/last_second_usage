@@ -26,8 +26,9 @@ Commands:
     stats             Print historical run analytics (success rate, category breakdown).
     pause               Pause the queue; check/watch skip processing until resumed.
     resume              Resume the queue after a pause.
-    notify-test         Send a test webhook/Slack notification (verify WEBHOOK_URL).
+    notify-test         Send a test webhook/Slack/Discord notification (verify WEBHOOK_URL).
     copilot-usage       Validate/explain the Copilot usage source (setup doctor).
+    discord             Run the Discord control bot (drive commands from a channel).
 
 Trigger conditions (env-overridable):
     THRESHOLD_MINUTES  default 45   - minutes left in the block to activate
@@ -47,6 +48,16 @@ Run-completion notifier (optional; off unless WEBHOOK_URL is set):
     WEBHOOK_NOTIFY_ON  default all  - comma list of statuses to notify on (prefix
                                       match, e.g. "ok,timeout-gaveup"), or "all".
     WEBHOOK_TIMEOUT    default 10   - POST timeout in seconds.
+                                      A Discord webhook URL (contains
+                                      "discord.com/api/webhooks") is auto-detected
+                                      and sent a Discord {"content": ...} message.
+
+Discord control bot (optional; off unless DISCORD_BOT_TOKEN is set; `discord` cmd):
+    DISCORD_BOT_TOKEN     default ""  - bot token; enables the `discord` command.
+                                        Needs the `discord.py` package installed.
+    DISCORD_PREFIX        default "!" - command prefix listened for in channels.
+    DISCORD_CHANNEL_ID    default ""  - restrict control to this channel id (empty=any).
+    DISCORD_ALLOWED_USERS default ""  - comma list of user ids allowed (empty=any).
 
 Copilot provider (all opt-in; ignored unless COPILOT_ENABLED is set):
     COPILOT_ENABLED            default 0    - 1 enables Copilot monitoring
@@ -124,6 +135,19 @@ CLAUDE_FLAGS = os.getenv("CLAUDE_FLAGS", "--permission-mode acceptEdits").split(
 WEBHOOK_URL = os.getenv("WEBHOOK_URL", "").strip()
 WEBHOOK_TIMEOUT = int(os.getenv("WEBHOOK_TIMEOUT", "10"))
 WEBHOOK_NOTIFY_ON = os.getenv("WEBHOOK_NOTIFY_ON", "all").strip()
+
+# ---------- Discord bot control (optional; off unless DISCORD_BOT_TOKEN set) ----------
+# A small Discord bot lets you drive the same commands from a chat channel
+# (status / plan / ideas / add / pause / resume / check / stats / run). It is
+# opt-in and needs the `discord.py` package; without the token the `discord`
+# command just prints setup help. A Discord *webhook* URL (containing
+# "discord.com/api/webhooks") is also auto-detected by the run-completion
+# notifier, so run results can post to the same channel without the bot.
+DISCORD_BOT_TOKEN = os.getenv("DISCORD_BOT_TOKEN", "").strip()
+DISCORD_PREFIX = os.getenv("DISCORD_PREFIX", "!").strip() or "!"
+# Optional allow-lists; empty means "no restriction on that dimension".
+DISCORD_CHANNEL_ID = os.getenv("DISCORD_CHANNEL_ID", "").strip()
+DISCORD_ALLOWED_USERS = [u.strip() for u in os.getenv("DISCORD_ALLOWED_USERS", "").split(",") if u.strip()]
 
 # ---------- Copilot provider (optional second service) ----------
 # GitHub Copilot meters "premium requests" against a *monthly* allowance rather
@@ -922,6 +946,13 @@ def build_notification(provider_name: str, idea: str, status: str,
                 f"*Provider:* {provider_name}   *Run:* `{run_dir.name}`\n"
                 f"*Idea:* {idea}")
         body = json.dumps({"text": text}).encode()
+    elif "discord.com/api/webhooks" in url or "discordapp.com/api/webhooks" in url:
+        icon = "✅" if succeeded else "⚠️"
+        text = (f"{icon} **last_second_usage** run finished — `{status}`\n"
+                f"**Provider:** {provider_name}   **Run:** `{run_dir.name}`\n"
+                f"**Idea:** {idea}")
+        # Discord caps message content at 2000 chars.
+        body = json.dumps({"content": text[:2000]}).encode()
     else:
         body = json.dumps(payload).encode()
     return body, {"Content-Type": "application/json"}
@@ -1450,7 +1481,12 @@ def cmd_notify_test() -> None:
         print("WEBHOOK_URL is not set; nothing to notify. "
               "Set WEBHOOK_URL to a webhook or Slack incoming-webhook URL.")
         sys.exit(1)
-    kind = "Slack" if "hooks.slack.com" in WEBHOOK_URL else "generic webhook"
+    if "hooks.slack.com" in WEBHOOK_URL:
+        kind = "Slack"
+    elif "discord.com/api/webhooks" in WEBHOOK_URL or "discordapp.com/api/webhooks" in WEBHOOK_URL:
+        kind = "Discord webhook"
+    else:
+        kind = "generic webhook"
     print(f"Sending test notification to {kind}: {WEBHOOK_URL}")
     sent = notify_run_complete("claude", "Test notification from last_second_usage",
                                "ok", RUNS_DIR / "test-run")
@@ -1468,6 +1504,161 @@ def cmd_run_one(provider_name: str = "claude") -> None:
         print("No pending ideas in ideas.txt")
         sys.exit(1)
     run_idea(provider, idea, IDEA_TIMEOUT)
+
+
+# ---------- Discord bot control ----------
+
+DISCORD_HELP_LINES = [
+    "**last_second_usage — Discord control**",
+    f"`{DISCORD_PREFIX}status`   window status for every provider + pending ideas",
+    f"`{DISCORD_PREFIX}plan`     dry-run: which ideas would run now",
+    f"`{DISCORD_PREFIX}ideas`    list the pending idea queue",
+    f"`{DISCORD_PREFIX}add <idea>`  append an idea to the bottom of the queue",
+    f"`{DISCORD_PREFIX}pause` / `{DISCORD_PREFIX}resume`  hold / release the queue",
+    f"`{DISCORD_PREFIX}check`    run one trigger evaluation now",
+    f"`{DISCORD_PREFIX}stats`    historical run analytics",
+    f"`{DISCORD_PREFIX}run [claude|copilot]`  force-run the next idea now",
+    f"`{DISCORD_PREFIX}help`     this message",
+]
+
+
+def _capture_text(func, *args, **kwargs) -> str:
+    """Run a cmd_* function and capture what it prints to stdout as a string.
+
+    Color is already auto-disabled when stdout is not a TTY, so captured text is
+    plain. Lets the Discord bot reuse the exact CLI command bodies verbatim."""
+    import contextlib
+    import io
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        func(*args, **kwargs)
+    return buf.getvalue().rstrip() or "(no output)"
+
+
+def handle_discord_command(name: str, arg: str = "") -> str:
+    """Map a parsed Discord command (name + remaining text) to a reply string.
+
+    Pure and side-effect-bounded to the same operations the CLI exposes, so it is
+    unit-testable without a live gateway connection. Unknown commands return a
+    hint rather than raising."""
+    name = name.lower().lstrip(DISCORD_PREFIX)
+    arg = arg.strip()
+    if name in ("status", "s"):
+        return _capture_text(cmd_status)
+    if name == "plan":
+        return _capture_text(cmd_plan)
+    if name in ("ideas", "queue", "q"):
+        ideas = pending_ideas()
+        if not ideas:
+            return "Idea queue is empty."
+        listed = "\n".join(f"{i}. {idea}" for i, idea in enumerate(ideas, 1))
+        return f"Pending ideas ({len(ideas)}):\n{listed}"
+    if name == "add":
+        if not arg:
+            return f"Usage: `{DISCORD_PREFIX}add <idea text>`"
+        requeue_idea_bottom(arg)
+        return f"Added to the bottom of the queue:\n{arg}"
+    if name == "pause":
+        return _capture_text(cmd_pause)
+    if name == "resume":
+        return _capture_text(cmd_resume)
+    if name == "stats":
+        return _capture_text(cmd_stats)
+    if name == "check":
+        out = _capture_text(cmd_check)
+        return out if out and out != "(no output)" else "Check complete (nothing fired)."
+    if name in ("run", "run-one"):
+        provider = arg or "claude"
+        if provider not in ("claude", "copilot"):
+            return f"Unknown provider {provider!r}; use `claude` or `copilot`."
+        if not pending_ideas():
+            return "No pending ideas in the queue."
+        out = _capture_text(cmd_run_one, provider)
+        return f"Run started on {provider}.\n{out}" if out != "(no output)" else f"Run started on {provider}."
+    if name in ("help", "?", "commands"):
+        return "\n".join(DISCORD_HELP_LINES)
+    return f"Unknown command {name!r}. Try `{DISCORD_PREFIX}help`."
+
+
+def _discord_authorized(channel_id: str, user_id: str) -> bool:
+    """Whether a message from this channel/user is allowed to control runs.
+
+    Empty allow-lists mean "unrestricted on that dimension"; configuring either
+    DISCORD_CHANNEL_ID or DISCORD_ALLOWED_USERS narrows access accordingly."""
+    if DISCORD_CHANNEL_ID and str(channel_id) != DISCORD_CHANNEL_ID:
+        return False
+    if DISCORD_ALLOWED_USERS and str(user_id) not in DISCORD_ALLOWED_USERS:
+        return False
+    return True
+
+
+def _discord_chunks(text: str, limit: int = 1900) -> "list[str]":
+    """Split a reply into Discord-safe code-block chunks (2000-char hard cap)."""
+    chunks = []
+    for i in range(0, max(len(text), 1), limit):
+        chunks.append("```\n" + text[i:i + limit] + "\n```")
+    return chunks
+
+
+def cmd_discord() -> None:
+    """Run the Discord control bot (blocks until interrupted).
+
+    Listens for `<prefix>command` messages in allowed channels and replies with
+    the output of the matching CLI command. Long-running commands (check / run)
+    execute in a worker thread so the gateway heartbeat is never blocked."""
+    if not DISCORD_BOT_TOKEN:
+        print("DISCORD_BOT_TOKEN is not set. To control runs from Discord:\n"
+              "  1. Create a bot at https://discord.com/developers/applications\n"
+              "     and enable the 'Message Content Intent' under its Bot settings.\n"
+              "  2. Invite it to your server with the 'Send Messages' permission.\n"
+              "  3. export DISCORD_BOT_TOKEN=<token>   (optionally DISCORD_CHANNEL_ID,\n"
+              "     DISCORD_ALLOWED_USERS, DISCORD_PREFIX) and re-run `discord`.\n"
+              f"  Commands use the `{DISCORD_PREFIX}` prefix; send `{DISCORD_PREFIX}help` once connected.")
+        sys.exit(1)
+    try:
+        import discord
+    except ImportError:
+        print("The Discord bot needs the 'discord.py' package, which is not installed.\n"
+              "  Install it with:  pip install discord.py\n"
+              "(A Discord *webhook* URL in WEBHOOK_URL works without this package — it\n"
+              " posts run-completion messages but cannot accept commands.)")
+        sys.exit(1)
+
+    import asyncio
+
+    intents = discord.Intents.default()
+    intents.message_content = True
+    client = discord.Client(intents=intents)
+
+    @client.event
+    async def on_ready():
+        log(f"Discord bot connected as {client.user}. Prefix: {DISCORD_PREFIX!r}. "
+            f"Send {DISCORD_PREFIX}help in an allowed channel.")
+
+    @client.event
+    async def on_message(message):
+        if message.author == client.user or message.author.bot:
+            return
+        content = (message.content or "").strip()
+        if not content.startswith(DISCORD_PREFIX):
+            return
+        if not _discord_authorized(message.channel.id, message.author.id):
+            return
+        body = content[len(DISCORD_PREFIX):].strip()
+        if not body:
+            return
+        parts = body.split(maxsplit=1)
+        name, arg = parts[0], (parts[1] if len(parts) > 1 else "")
+        loop = asyncio.get_running_loop()
+        try:
+            reply = await loop.run_in_executor(None, handle_discord_command, name, arg)
+        except Exception as e:  # never let one bad command kill the bot
+            reply = f"Command failed: {e}"
+        for chunk in _discord_chunks(reply):
+            await message.channel.send(chunk)
+
+    log("Starting Discord bot. Ctrl+C to stop.")
+    client.run(DISCORD_BOT_TOKEN)
 
 
 def main() -> None:
@@ -1496,6 +1687,8 @@ def main() -> None:
         cmd_notify_test()
     elif cmd == "copilot-usage":
         cmd_copilot_usage()
+    elif cmd == "discord":
+        cmd_discord()
     else:
         print(__doc__)
         sys.exit(2)

@@ -390,3 +390,51 @@ trigger, percent-unknown (cap disabled, time-only trigger), and an explained
 > Note: this environment's permission policy blocked running Python/pytest, so
 > the new tests were written to the existing fixtures/conventions but not
 > executed here — run `python -m pytest -q` to confirm.
+
+## Discord bot integration — control runs from a chat channel
+
+Added a Discord control surface so the queue can be driven from a phone or
+shared channel instead of a terminal. Two complementary pieces, both opt-in and
+both leaving the default Claude-only behavior untouched:
+
+**Inbound — the `discord` command (control bot)**
+
+- New `python3 last_second.py discord` runs a small `discord.py` bot that listens
+  for prefixed commands and replies with the *exact* output of the matching CLI
+  command. Supported: `!status`, `!plan`, `!ideas`, `!add <idea>`, `!pause`,
+  `!resume`, `!check`, `!stats`, `!run [claude|copilot]`, `!help`.
+- The command bodies are reused verbatim via `_capture_text()`, which captures a
+  `cmd_*` function's stdout (color is already auto-disabled off a TTY, so replies
+  are clean text). The dispatch lives in a pure, testable
+  `handle_discord_command(name, arg)` — no gateway needed to unit-test it.
+- Access control: `DISCORD_CHANNEL_ID` and `DISCORD_ALLOWED_USERS` (comma list)
+  gate which channel/users may issue commands; empty means unrestricted. The
+  prefix is configurable via `DISCORD_PREFIX` (default `!`).
+- Robustness: long commands (`!check`, `!run`) run in a worker thread so the
+  gateway heartbeat never stalls; a failing command replies with the error
+  instead of crashing the bot; replies are chunked to Discord's 2000-char limit.
+- Graceful degradation: no `DISCORD_BOT_TOKEN` prints step-by-step setup help and
+  exits non-zero; a missing `discord.py` package prints the `pip install` hint.
+  The package is **not** a hard dependency — importing `last_second` and every
+  other command work without it.
+
+**Outbound — Discord webhook auto-detection**
+
+- `build_notification()` now recognizes a `discord.com/api/webhooks` URL and
+  sends a Discord-shaped `{"content": …}` message (alongside the existing Slack
+  and generic-webhook shapes), so run-completion pings can post to the same
+  channel without running the bot. `notify-test` reports the detected kind.
+
+**Docs** — README gains a "Discord control bot" section with the command table
+and setup notes; the env-var table and module docstring list the new variables
+and command.
+
+**Tests** — 13 new cases in `test_last_second.py` covering the help/unknown
+replies, `!ideas` (including comment exclusion and empty queue), `!add`
+append-to-bottom and its usage hint, `!run` provider/empty-queue guards, the
+channel/user authorization matrix, reply chunking under the 2000-char cap, and
+the Discord webhook payload shape.
+
+> Note: this environment's permission policy blocked running Python/pytest, so
+> the new code and tests follow the existing fixtures/conventions but were not
+> executed here — run `python -m pytest -q` to confirm.

@@ -725,3 +725,86 @@ def test_cmd_stats_success_rate_calculation(monkeypatch, tmp_path, capsys):
     ls.cmd_stats()
     out = capsys.readouterr().out
     assert "75" in out  # 75% success rate
+
+
+# ---------- Discord control bot ----------
+
+def test_discord_help_lists_commands():
+    out = ls.handle_discord_command("help")
+    assert "status" in out and "ideas" in out and "add" in out
+
+
+def test_discord_unknown_command_hints():
+    out = ls.handle_discord_command("frobnicate")
+    assert "Unknown command" in out and "help" in out
+
+
+def test_discord_ideas_lists_queue(state_files):
+    state_files["IDEAS_FILE"].write_text("first idea\n# a comment\nsecond idea\n")
+    out = ls.handle_discord_command("ideas")
+    assert "first idea" in out and "second idea" in out
+    assert "a comment" not in out  # comments are not pending ideas
+
+
+def test_discord_ideas_empty(state_files):
+    out = ls.handle_discord_command("ideas")
+    assert "empty" in out.lower()
+
+
+def test_discord_add_appends_to_bottom(state_files):
+    state_files["IDEAS_FILE"].write_text("existing\n")
+    out = ls.handle_discord_command("add", "brand new idea")
+    assert "Added" in out
+    assert ls.pending_ideas() == ["existing", "brand new idea"]
+
+
+def test_discord_add_without_text_shows_usage(state_files):
+    out = ls.handle_discord_command("add", "")
+    assert "Usage" in out
+
+
+def test_discord_run_unknown_provider():
+    out = ls.handle_discord_command("run", "gpt")
+    assert "Unknown provider" in out
+
+
+def test_discord_run_empty_queue(state_files):
+    out = ls.handle_discord_command("run")
+    assert "No pending ideas" in out
+
+
+def test_discord_authorized_no_restrictions(monkeypatch):
+    monkeypatch.setattr(ls, "DISCORD_CHANNEL_ID", "")
+    monkeypatch.setattr(ls, "DISCORD_ALLOWED_USERS", [])
+    assert ls._discord_authorized(1, 2) is True
+
+
+def test_discord_authorized_channel_filter(monkeypatch):
+    monkeypatch.setattr(ls, "DISCORD_CHANNEL_ID", "100")
+    monkeypatch.setattr(ls, "DISCORD_ALLOWED_USERS", [])
+    assert ls._discord_authorized(100, 5) is True
+    assert ls._discord_authorized(999, 5) is False
+
+
+def test_discord_authorized_user_filter(monkeypatch):
+    monkeypatch.setattr(ls, "DISCORD_CHANNEL_ID", "")
+    monkeypatch.setattr(ls, "DISCORD_ALLOWED_USERS", ["7", "8"])
+    assert ls._discord_authorized(1, 7) is True
+    assert ls._discord_authorized(1, 9) is False
+
+
+def test_discord_chunks_respect_limit():
+    chunks = ls._discord_chunks("x" * 4000)
+    assert len(chunks) == 3  # 1900 + 1900 + 200
+    assert all(len(c) <= 2000 for c in chunks)
+
+
+def test_discord_webhook_notification_shape():
+    body, headers = ls.build_notification(
+        "claude", "an idea", "ok", ls.RUNS_DIR / "run-x",
+        "https://discord.com/api/webhooks/123/abc")
+    payload = json.loads(body)
+    assert "content" in payload
+    assert "an idea" in payload["content"]
+    assert "claude" in payload["content"]
+    assert headers["Content-Type"] == "application/json"

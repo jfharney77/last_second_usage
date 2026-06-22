@@ -29,7 +29,8 @@ python3 last_second.py watch             # poll every 60s (leave running in a te
 python3 last_second.py run-one           # force-run the next idea on Claude now (testing)
 python3 last_second.py run-one copilot   # force-run the next idea on Copilot now
 python3 last_second.py copilot-usage     # validate/explain the Copilot usage source (setup doctor)
-python3 last_second.py notify-test       # send a test webhook/Slack notification
+python3 last_second.py notify-test       # send a test webhook/Slack/Discord notification
+python3 last_second.py discord           # run the Discord control bot (commands from a channel)
 ```
 
 ## Run-completion notifications (webhook / Slack, opt-in)
@@ -52,7 +53,9 @@ the run, so you find out when an idea completes without watching the terminal:
 
 A **Slack incoming-webhook** URL (one containing `hooks.slack.com`) is
 auto-detected and sent a Slack-shaped `{"text": …}` message instead, so it
-renders as a channel post. Notifying is best-effort — a failed/unreachable
+renders as a channel post. A **Discord webhook** URL (one containing
+`discord.com/api/webhooks`) is likewise auto-detected and sent a Discord
+`{"content": …}` message. Notifying is best-effort — a failed/unreachable
 webhook is logged and never interrupts or fails a run.
 
 ```bash
@@ -63,6 +66,43 @@ python3 last_second.py notify-test       # verify it's wired up
 Use `WEBHOOK_NOTIFY_ON` to filter by status (comma list, prefix-matched), e.g.
 `WEBHOOK_NOTIFY_ON=ok,timeout-gaveup` to only ping on successes and final
 timeouts; the default `all` notifies on every completion.
+
+## Discord control bot (opt-in)
+
+Beyond one-way notifications, you can **drive runs from a Discord channel**. The
+`discord` command runs a small bot that listens for prefixed commands and replies
+with the same output the CLI produces:
+
+```bash
+pip install discord.py                       # one-time dependency
+export DISCORD_BOT_TOKEN="<your bot token>"  # from the Discord developer portal
+python3 last_second.py discord               # connects and waits for commands
+```
+
+In any allowed channel:
+
+| Command | Action |
+|---------|--------|
+| `!status` | Window status for every provider + pending ideas |
+| `!plan` | Dry-run: which ideas would run right now |
+| `!ideas` | List the pending idea queue |
+| `!add <idea>` | Append an idea to the bottom of the queue |
+| `!pause` / `!resume` | Hold / release the queue |
+| `!check` | Run one trigger evaluation now |
+| `!stats` | Historical run analytics |
+| `!run [claude\|copilot]` | Force-run the next idea now |
+| `!help` | List the commands |
+
+Setup notes:
+
+- Create a bot at the [Discord developer portal](https://discord.com/developers/applications),
+  enable the **Message Content Intent**, and invite it with **Send Messages**.
+- `DISCORD_PREFIX` changes the `!` prefix. `DISCORD_CHANNEL_ID` restricts control
+  to a single channel, and `DISCORD_ALLOWED_USERS` (comma-separated ids) restricts
+  who may issue commands — both default to unrestricted, so set at least one if the
+  bot lives in a shared server.
+- Long commands (`!check`, `!run`) execute in a worker thread so the bot stays
+  responsive, and replies are chunked to fit Discord's 2000-char message limit.
 
 ## GitHub Copilot (second provider, opt-in)
 
@@ -149,9 +189,13 @@ Add ideas by appending lines to `ideas.txt` (top idea runs first). Each run:
 | `COPILOT_USAGE_CMD` | _(empty)_ | Shell cmd printing usage JSON (wins over the file) |
 | `COPILOT_BIN` | `copilot` | Copilot CLI used to run an idea |
 | `COPILOT_FLAGS` | `--allow-all-tools` | Extra flags for `copilot -p` |
-| `WEBHOOK_URL` | _(empty)_ | POST a JSON run-completion payload here; a `hooks.slack.com` URL gets a Slack message instead |
+| `WEBHOOK_URL` | _(empty)_ | POST a JSON run-completion payload here; a `hooks.slack.com` / `discord.com/api/webhooks` URL gets a Slack / Discord message instead |
 | `WEBHOOK_NOTIFY_ON` | `all` | Statuses to notify on (comma list, prefix-matched) or `all` |
 | `WEBHOOK_TIMEOUT` | `10` | Webhook POST timeout (seconds) |
+| `DISCORD_BOT_TOKEN` | _(empty)_ | Bot token; enables the `discord` control command (needs `discord.py`) |
+| `DISCORD_PREFIX` | `!` | Command prefix the bot listens for |
+| `DISCORD_CHANNEL_ID` | _(empty)_ | Restrict control to this channel id (empty = any) |
+| `DISCORD_ALLOWED_USERS` | _(empty)_ | Comma list of user ids allowed to issue commands (empty = any) |
 
 For fully autonomous runs (letting ideas execute shell commands without
 prompts) set `CLAUDE_FLAGS="--dangerously-skip-permissions"` — runs happen in
