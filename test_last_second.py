@@ -1646,3 +1646,121 @@ def test_execute_run_recorded_fallback_on_popen_error(run_idea_env, monkeypatch)
     status, _ = ls._execute_run(ls.CLAUDE_PROVIDER, "risky idea", run_dir, 30)
 
     assert status == "ok"  # fallback succeeded
+
+
+# ---------- per-run artifact bundler (bundle_run_artifacts / cmd_bundle) ----------
+
+def _seed_run_dir(tmp_path, name="20260622-000000-demo-idea", *, cast=False):
+    """Create a fake completed run directory with the usual artifacts."""
+    run_dir = tmp_path / "runs" / name
+    run_dir.mkdir(parents=True)
+    (run_dir / ls.CLAUDE_PROVIDER.output_name).write_text("# transcript\n")
+    (run_dir / ls.CLAUDE_PROVIDER.error_name).write_text("a warning\n")
+    if cast:
+        (run_dir / "replay.cast").write_text('{"version":2}\n')
+    return run_dir
+
+
+def _zip_names(path):
+    import zipfile
+    with zipfile.ZipFile(path) as zf:
+        return set(zf.namelist())
+
+
+def test_bundle_collects_prompt_outputs_and_logs(run_idea_env, monkeypatch):
+    monkeypatch.setattr(ls, "BUNDLE_ARTIFACTS", True)
+    run_dir = _seed_run_dir(run_idea_env, cast=True)
+
+    out = ls.bundle_run_artifacts(run_dir, "demo idea", ls.CLAUDE_PROVIDER, "ok")
+
+    assert out == run_dir / ls.BUNDLE_NAME
+    assert out.exists()
+    # The prompt (never otherwise persisted) and a metadata sidecar are captured.
+    assert "demo idea" in (run_dir / ls.PROMPT_FILENAME).read_text()
+    meta = json.loads((run_dir / ls.BUNDLE_META_FILENAME).read_text())
+    assert meta["idea"] == "demo idea" and meta["status"] == "ok"
+    assert meta["provider"] == "claude" and meta["run_dir"] == run_dir.name
+    # Everything but the zip itself is inside the archive.
+    names = _zip_names(out)
+    assert {ls.CLAUDE_PROVIDER.output_name, ls.CLAUDE_PROVIDER.error_name,
+            "replay.cast", ls.PROMPT_FILENAME, ls.BUNDLE_META_FILENAME} <= names
+    assert ls.BUNDLE_NAME not in names
+
+
+def test_bundle_disabled_is_noop(run_idea_env, monkeypatch):
+    monkeypatch.setattr(ls, "BUNDLE_ARTIFACTS", False)
+    run_dir = _seed_run_dir(run_idea_env)
+
+    assert ls.bundle_run_artifacts(run_dir, "demo idea", ls.CLAUDE_PROVIDER, "ok") is None
+    assert not (run_dir / ls.BUNDLE_NAME).exists()
+    # force=True overrides the disable switch (used by the `bundle` command).
+    assert ls.bundle_run_artifacts(run_dir, "demo idea", ls.CLAUDE_PROVIDER, "ok",
+                                   force=True) is not None
+
+
+def test_bundle_can_exclude_cast(run_idea_env, monkeypatch):
+    monkeypatch.setattr(ls, "BUNDLE_ARTIFACTS", True)
+    monkeypatch.setattr(ls, "BUNDLE_INCLUDE_CAST", False)
+    run_dir = _seed_run_dir(run_idea_env, cast=True)
+
+    out = ls.bundle_run_artifacts(run_dir, "demo idea", ls.CLAUDE_PROVIDER, "ok")
+    assert "replay.cast" not in _zip_names(out)
+
+
+def test_bundle_missing_dir_is_safe(run_idea_env, monkeypatch):
+    monkeypatch.setattr(ls, "BUNDLE_ARTIFACTS", True)
+    gone = run_idea_env / "runs" / "does-not-exist"
+    assert ls.bundle_run_artifacts(gone, "x", ls.CLAUDE_PROVIDER, "ok", force=True) is None
+
+
+def test_bundle_error_never_raises(run_idea_env, monkeypatch):
+    """A failure inside bundling is swallowed (logged) so a run is never harmed."""
+    monkeypatch.setattr(ls, "BUNDLE_ARTIFACTS", True)
+    run_dir = _seed_run_dir(run_idea_env)
+
+    def boom(*a, **kw):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(ls.zipfile, "ZipFile", boom)
+    assert ls.bundle_run_artifacts(run_dir, "demo idea", ls.CLAUDE_PROVIDER, "ok") is None
+
+
+def test_run_idea_bundles_completed_run(run_idea_env, monkeypatch):
+    """run_idea wires bundling into the normal completion path."""
+    monkeypatch.setattr(ls, "BUNDLE_ARTIFACTS", True)
+    monkeypatch.setattr(ls, "VALIDATE_IDEAS", False)
+    monkeypatch.setattr(ls.subprocess, "run",
+                        lambda *a, **kw: _proc(stdout="built it", returncode=0))
+
+    status = ls.run_idea(ls.CLAUDE_PROVIDER, "build a thing", 30)
+    assert status == "ok"
+
+    done = (run_idea_env / "ideas_done.txt").read_text()
+    last_dir = done.strip().split("-> ")[-1].strip()
+    bundle = run_idea_env / "runs" / last_dir / ls.BUNDLE_NAME
+    assert bundle.exists()
+    assert ls.PROMPT_FILENAME in _zip_names(bundle)
+
+
+def test_cmd_bundle_rebuilds_named_dir(run_idea_env, monkeypatch, capsys):
+    monkeypatch.setattr(ls, "BUNDLE_ARTIFACTS", False)  # forced anyway by the command
+    run_dir = _seed_run_dir(run_idea_env)
+    monkeypatch.setattr(ls.sys, "argv", ["last_second.py", "bundle", run_dir.name])
+
+    ls.cmd_bundle()
+    out = capsys.readouterr().out
+    assert "Bundled 1/1" in out
+    assert (run_dir / ls.BUNDLE_NAME).exists()
+
+
+def test_cmd_bundle_all_and_missing(run_idea_env, monkeypatch, capsys):
+    monkeypatch.setattr(ls, "BUNDLE_ARTIFACTS", True)
+    a = _seed_run_dir(run_idea_env, name="20260622-000001-aaa")
+    _seed_run_dir(run_idea_env, name="20260622-000002-bbb")
+    # Pre-bundle one so --missing skips it.
+    ls.bundle_run_artifacts(a, "idea a", ls.CLAUDE_PROVIDER, "ok", force=True)
+
+    monkeypatch.setattr(ls.sys, "argv", ["last_second.py", "bundle", "--all", "--missing"])
+    ls.cmd_bundle()
+    out = capsys.readouterr().out
+    assert "Bundled 1/1" in out  # only the un-bundled dir

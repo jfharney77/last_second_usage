@@ -28,6 +28,7 @@ Commands:
     generate          Generate ideas now if the queue is low (normally auto-runs during check).
     stats             Print historical run analytics (success rate, category breakdown).
     archive [query]   Search historical runs by project, idea slug, and date (see below).
+    bundle [dir ...]  (Re)build a run's artifacts.zip (prompt+outputs+logs) (see below).
     pause               Pause the queue; check/watch skip processing until resumed.
     resume              Resume the queue after a pause.
     notify-test         Send a test webhook/Slack/Discord notification (verify WEBHOOK_URL).
@@ -126,6 +127,17 @@ Screencast replay recording (optional; off by default):
                                       No external tools required to record; asciinema
                                       is only needed for playback.
 
+Per-run artifact bundler (optional; on by default):
+    BUNDLE_ARTIFACTS     default 1    - 0 disables auto-bundling. When on, every
+                                        finished run's prompt, transcript(s), error
+                                        log(s), replay.cast, and a bundle_meta.json
+                                        sidecar are zipped into <run>/artifacts.zip.
+    BUNDLE_NAME          default artifacts.zip - archive filename inside the run dir.
+    BUNDLE_INCLUDE_CAST  default 1    - 0 leaves the (large) replay.cast out of the zip.
+  Bundling is best-effort: a failure is logged and never affects the run. The
+  `bundle [dir ...]` command (re)builds the archive for existing run dirs on
+  demand (--latest / --all / --missing), forced regardless of BUNDLE_ARTIFACTS.
+
 Discord control bot (optional; off unless DISCORD_BOT_TOKEN is set; `discord` cmd):
     DISCORD_BOT_TOKEN     default ""  - bot token; enables the `discord` command.
                                         Needs the `discord.py` package installed.
@@ -182,6 +194,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
@@ -248,6 +261,22 @@ WEBHOOK_TIMEOUT = int(os.getenv("WEBHOOK_TIMEOUT", "10"))
 WEBHOOK_NOTIFY_ON = os.getenv("WEBHOOK_NOTIFY_ON", "all").strip()
 DESKTOP_NOTIFY = os.getenv("DESKTOP_NOTIFY", "1").strip().lower() not in ("0", "", "false", "no")
 RECORD_REPLAY = os.getenv("RECORD_REPLAY", "0").strip().lower() not in ("0", "", "false", "no")
+
+# ---------- per-run artifact bundler (optional; on by default) ----------
+# When a run finishes, the run directory's artifacts — the rendered prompt, the
+# provider transcript(s), any error log, the replay.cast (if recorded), plus a
+# small bundle_meta.json describing the run — are collected into a single
+# <run_dir>/artifacts.zip so a run can be archived, attached to a ticket, or
+# handed off as one self-describing file. It is best-effort: any failure is
+# logged and never changes a run's status or interrupts it. Set BUNDLE_ARTIFACTS=0
+# to disable. BUNDLE_NAME renames the archive; BUNDLE_INCLUDE_CAST=0 leaves the
+# (potentially large) replay.cast out of the bundle. The `bundle` command can
+# (re)build the archive for any existing run directory on demand.
+BUNDLE_ARTIFACTS = os.getenv("BUNDLE_ARTIFACTS", "1").strip().lower() not in ("0", "", "false", "no")
+BUNDLE_NAME = os.getenv("BUNDLE_NAME", "artifacts.zip").strip() or "artifacts.zip"
+BUNDLE_INCLUDE_CAST = os.getenv("BUNDLE_INCLUDE_CAST", "1").strip().lower() not in ("0", "", "false", "no")
+PROMPT_FILENAME = "prompt.txt"          # rendered prompt captured into the run dir for the bundle
+BUNDLE_META_FILENAME = "bundle_meta.json"  # run metadata sidecar written alongside the bundle
 
 # ---------- Datadog metrics export (optional; off unless DATADOG_API_KEY set) ----------
 # When a Datadog API key is configured, token-usage and run/idea metrics are
@@ -1925,6 +1954,55 @@ def _execute_run(provider: Provider, idea: str, run_dir: Path, time_budget_s: in
     return _execute_run_standard(provider, idea, run_dir, time_budget_s)
 
 
+def bundle_run_artifacts(run_dir: Path, idea: str, provider: "Provider | None",
+                         status: str, *, force: bool = False) -> "Path | None":
+    """Collect a finished run's artifacts into a single <run_dir>/<BUNDLE_NAME>.
+
+    Captures the rendered prompt (the run dir is otherwise the only record of the
+    output, never the prompt) and a bundle_meta.json sidecar, then zips every
+    regular file in the directory — transcript(s), error log(s), replay.cast,
+    prompt, metadata — into one archive. The bundle itself and, when
+    BUNDLE_INCLUDE_CAST is off, replay.cast are excluded.
+
+    Best-effort by design: returns the bundle path on success or None when
+    bundling is disabled (and not `force`d), the run dir is missing, or anything
+    goes wrong — every failure is logged, never raised, so a bundling problem can
+    neither fail nor interrupt a run.
+    """
+    if not (BUNDLE_ARTIFACTS or force):
+        return None
+    if not run_dir.is_dir():
+        return None
+    tag = f"[{provider.name}] " if provider is not None else ""
+    try:
+        # The prompt is never otherwise persisted; capture the exact rendered text
+        # so the bundle is self-describing without the surrounding tooling.
+        (run_dir / PROMPT_FILENAME).write_text(IDEA_PROMPT.format(idea=idea))
+        meta = {
+            "idea": idea,
+            "provider": provider.name if provider is not None else None,
+            "status": status,
+            "run_dir": run_dir.name,
+            "bundled_at": dt.datetime.now().isoformat(timespec="seconds"),
+        }
+        (run_dir / BUNDLE_META_FILENAME).write_text(json.dumps(meta, indent=2) + "\n")
+
+        bundle_path = run_dir / BUNDLE_NAME
+        members = sorted(
+            p for p in run_dir.iterdir()
+            if p.is_file() and p.name != BUNDLE_NAME
+            and (BUNDLE_INCLUDE_CAST or p.name != "replay.cast")
+        )
+        with zipfile.ZipFile(bundle_path, "w", zipfile.ZIP_DEFLATED) as zf:
+            for p in members:
+                zf.write(p, arcname=p.name)
+        log(f"{tag}Bundled {len(members)} artifact(s) -> {run_dir.name}/{BUNDLE_NAME}")
+        return bundle_path
+    except Exception as e:
+        log(f"{tag}Artifact bundling failed ({e}); continuing.")
+        return None
+
+
 def _is_fallback_failure(status: str, combined: str) -> bool:
     """Whether a run outcome warrants trying the fallback provider: a rate limit
     or a server-side (5xx / overloaded) error. Timeouts and ordinary nonzero
@@ -1971,6 +2049,7 @@ def run_idea(provider: Provider, idea: str, time_budget_s: int, _is_fallback: bo
             if fb_status == "ok":
                 clear_retry(idea)
                 mark_done(idea, "ok", fb_dir)
+                bundle_run_artifacts(fb_dir, idea, fb, "ok")
                 notify_run_complete(fb.name, idea, "ok", fb_dir)
                 dd_emit_run(fb.name, "ok")
                 notify_desktop("last_second_usage: idea ok (via fallback)", idea[:120])
@@ -1998,6 +2077,7 @@ def run_idea(provider: Provider, idea: str, time_budget_s: int, _is_fallback: bo
     elif status == "ok":
         clear_retry(idea)
     mark_done(idea, status, run_dir)
+    bundle_run_artifacts(run_dir, idea, provider, status)
     notify_run_complete(provider.name, idea, status, run_dir)
     dd_emit_run(provider.name, status)
     notify_desktop(f"last_second_usage: idea {status}", idea[:120])
@@ -2630,6 +2710,104 @@ def cmd_archive() -> None:
                  "or raise --limit (or --all).", "2"))
 
 
+_BUNDLE_USAGE = (
+    "Usage: bundle [DIR ...] [--latest] [--all] [--missing]\n"
+    "  (Re)build the per-run artifact bundle (<run>/" + BUNDLE_NAME + ") for one or\n"
+    "  more run directories. Each bundle zips the run's prompt, transcript(s),\n"
+    "  error log(s), replay.cast, and a bundle_meta.json sidecar.\n\n"
+    "  DIR ...     One or more run-dir names (or paths) under runs/.\n"
+    "  --latest    Bundle the most recently modified run directory.\n"
+    "  --all       Bundle every run directory under runs/.\n"
+    "  --missing   With --all, only run dirs that have no bundle yet.\n\n"
+    "  Idea text and status are recovered from ideas_done.txt when available\n"
+    "  (else an existing bundle_meta.json, else left unknown). Bundling here is\n"
+    "  forced, so it runs even when BUNDLE_ARTIFACTS=0."
+)
+
+
+def _bundle_context(run_dir: Path, index: dict) -> "tuple[str, str]":
+    """Recover (idea, status) for a run dir to stamp into its bundle metadata,
+    preferring ideas_done.txt, then a prior bundle_meta.json, then unknowns."""
+    rec = index.get(run_dir.name)
+    if rec:
+        return rec["idea"], rec["status"]
+    meta_path = run_dir / BUNDLE_META_FILENAME
+    if meta_path.is_file():
+        try:
+            meta = json.loads(meta_path.read_text())
+            return meta.get("idea") or "(unknown)", meta.get("status") or "unknown"
+        except (OSError, ValueError):
+            pass
+    return "(unknown)", "unknown"
+
+
+def cmd_bundle() -> None:
+    """(Re)build the artifact bundle for one or more existing run directories."""
+    args = sys.argv[2:]
+    if args and args[0] in ("-h", "--help"):
+        print(_BUNDLE_USAGE)
+        return
+
+    names: list[str] = []
+    latest = want_all = only_missing = False
+    for a in args:
+        if a == "--latest":
+            latest = True
+        elif a == "--all":
+            want_all = True
+        elif a == "--missing":
+            only_missing = True
+        elif a.startswith("--"):
+            print(f"Unknown option: {a}\n{_BUNDLE_USAGE}")
+            sys.exit(2)
+        else:
+            names.append(a)
+
+    if not (names or latest or want_all):
+        print(_BUNDLE_USAGE)
+        sys.exit(2)
+
+    if not RUNS_DIR.is_dir():
+        print("No runs directory yet; nothing to bundle.")
+        return
+    all_dirs = sorted((p for p in RUNS_DIR.iterdir() if p.is_dir()), key=lambda p: p.name)
+
+    targets: list[Path] = []
+    if want_all:
+        targets.extend(all_dirs)
+    if latest:
+        recent = max(all_dirs, key=lambda p: p.stat().st_mtime, default=None)
+        if recent is not None:
+            targets.append(recent)
+    for n in names:
+        # Accept a bare run-dir name or a path (absolute or relative to cwd/runs).
+        cand = Path(n)
+        run_dir = cand if cand.is_dir() else RUNS_DIR / Path(n).name
+        if not run_dir.is_dir():
+            print(_c(f"  skip {n}: not a run directory", "33"))
+            continue
+        targets.append(run_dir)
+
+    # De-dupe while preserving order, then optionally drop already-bundled dirs.
+    seen: set[str] = set()
+    ordered = [d for d in targets if not (d.name in seen or seen.add(d.name))]
+    if only_missing:
+        ordered = [d for d in ordered if not (d / BUNDLE_NAME).exists()]
+
+    if not ordered:
+        print("Nothing to bundle.")
+        return
+
+    index = {r["dir"]: r for r in build_archive_index()}
+    built = 0
+    for run_dir in ordered:
+        idea, status = _bundle_context(run_dir, index)
+        if bundle_run_artifacts(run_dir, idea, None, status, force=True) is not None:
+            built += 1
+    print(_c(f"Bundled {built}/{len(ordered)} run director"
+             f"{'y' if len(ordered) == 1 else 'ies'}.", "1"))
+
+
 def cmd_notify_test() -> None:
     """Send a test run-completion notification to verify webhook wiring."""
     if not WEBHOOK_URL:
@@ -2862,6 +3040,8 @@ def main() -> None:
         cmd_stats()
     elif cmd == "archive":
         cmd_archive()
+    elif cmd == "bundle":
+        cmd_bundle()
     elif cmd == "plan":
         cmd_plan()
     elif cmd == "validate":

@@ -1228,3 +1228,81 @@ python3 webapp/app.py   # http://localhost:8400
 - **Drag-scroll**: when the queue is long and the panel scrolls, dragging past
   the visible area doesn't auto-scroll — a known limitation of the native HTML5
   DnD API that requires a custom scroll-on-edge helper to fix.
+
+## [Integration] Per-run artifact bundler — Zip prompts, outputs, and logs after a run
+
+Each run already leaves a directory under `runs/<timestamp-slug>/` holding the
+provider transcript (`claude_output.md`), an error log on failure, and an
+optional `replay.cast`. What it never captured was the *prompt* that produced
+the output, and the artifacts were scattered as loose files — awkward to archive,
+attach to a ticket, or hand off. This change collects everything a finished run
+produced into one self-describing `runs/<dir>/artifacts.zip`.
+
+### What changed
+
+**`last_second.py`**
+
+- **`bundle_run_artifacts(run_dir, idea, provider, status, *, force=False)`** —
+  the core bundler. It:
+  - writes `prompt.txt` (the exact rendered `IDEA_PROMPT.format(idea=…)`, which
+    was previously never persisted anywhere) and a `bundle_meta.json` sidecar
+    (`idea`, `provider`, `status`, `run_dir`, `bundled_at`) into the run dir, then
+  - zips every regular file in the directory — transcript(s), error log(s),
+    `replay.cast`, `prompt.txt`, `bundle_meta.json` — into `artifacts.zip`
+    (`ZIP_DEFLATED`), excluding the archive itself.
+  - Is **best-effort**: disabled, a missing run dir, or *any* exception returns
+    `None` after logging — it can never fail or interrupt a run.
+- **Auto-bundle on completion** — `run_idea` calls the bundler right after
+  `mark_done` on both the normal completion path and the multi-provider fallback
+  success path, so every recorded run gets a bundle attributed to the provider
+  that actually completed it. The validation-reject path (sentinel run dir) is
+  skipped because the dir doesn't exist.
+- **`bundle` command** (`cmd_bundle`) — (re)builds the archive for existing run
+  directories on demand: `bundle <dir>…`, `bundle --latest`, `bundle --all`, and
+  `--missing` (with `--all`, skip dirs that already have a bundle). Idea/status
+  are recovered from `ideas_done.txt`, falling back to an existing
+  `bundle_meta.json`, then to unknowns. Manual bundling is `force`d so it works
+  even when auto-bundling is disabled — handy for back-filling the ~350 existing
+  run dirs.
+- **Config** (env-overridable, documented in the module docstring):
+  - `BUNDLE_ARTIFACTS` (default `1`) — set `0` to disable auto-bundling.
+  - `BUNDLE_NAME` (default `artifacts.zip`) — archive filename.
+  - `BUNDLE_INCLUDE_CAST` (default `1`) — `0` leaves the (potentially large)
+    `replay.cast` out of the zip.
+
+**`test_last_second.py`** — 8 new tests: artifact collection (prompt + meta +
+all loose files present, zip excludes itself), the disable switch and `force`
+override, cast exclusion, missing-dir safety, error-swallowing (a raising
+`zipfile.ZipFile` returns `None`), the `run_idea` integration path, and the
+`bundle` command (named dir, and `--all --missing`).
+
+### Usage
+
+```bash
+# Auto: every finished run now drops runs/<dir>/artifacts.zip (on by default).
+
+# Re-bundle specific runs, or back-fill on demand:
+python3 last_second.py bundle 20260622-000126-loop-context_window-008
+python3 last_second.py bundle --latest
+python3 last_second.py bundle --all --missing   # back-fill anything un-bundled
+
+# Inspect a bundle:
+unzip -l runs/<dir>/artifacts.zip
+#   prompt.txt  claude_output.md  claude_error.log  replay.cast  bundle_meta.json
+
+# Disable / tune:
+BUNDLE_ARTIFACTS=0 python3 last_second.py check        # off
+BUNDLE_INCLUDE_CAST=0 python3 last_second.py check     # omit replay.cast
+```
+
+### What remains
+
+- **No cross-run index**: each bundle is standalone. A top-level manifest (e.g.
+  `runs/bundles.jsonl`) summarizing every bundle would make bulk archival /
+  upload easier.
+- **No external upload**: the bundle stays local. A natural follow-on is an
+  optional "ship the zip to S3/GCS/an artifact store" hook reusing the existing
+  best-effort notifier pattern.
+- The failed *primary* run dir in a fallback-success case is left un-bundled
+  (only the completing fallback dir is bundled); `bundle --all` can sweep it up
+  if those failure artifacts are wanted.
