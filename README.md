@@ -177,6 +177,7 @@ Add ideas by appending lines to `ideas.txt` (top idea runs first). Each run:
 | `MAX_USAGE_PERCENT` | `95` | Don't spend if usage is already ≥ this (skipped if allotment can't be sized; set `TOKEN_LIMIT` to enforce) |
 | `TOKEN_LIMIT` | `auto` | Block allotment; `auto` = largest past block |
 | `IDEA_TIMEOUT` | `540` | Max seconds per idea (also capped by time left) |
+| `MAX_PARALLEL_IDEAS` | `1` | Run up to this many independent ideas concurrently per check (`1` = sequential) |
 | `MAX_IDEA_RETRIES` | `2` | Times a timed-out idea is re-queued before giving up |
 | `REFILL_MINUTES` | `60` | When the queue is empty and ≤ this many min remain, auto-pull a random idea from `IDEAS_SUGGESTIONS.md` |
 | `SUGGESTIONS_FILE` | `../IDEAS_SUGGESTIONS.md` | Source of suggestions for auto-refill |

@@ -438,3 +438,47 @@ the Discord webhook payload shape.
 > Note: this environment's permission policy blocked running Python/pytest, so
 > the new code and tests follow the existing fixtures/conventions but were not
 > executed here — run `python -m pytest -q` to confirm.
+
+## Parallel idea execution
+
+Added optional concurrency so a single near-reset window can burn through
+several independent ideas at once instead of strictly one-at-a-time. Controlled
+by the new `MAX_PARALLEL_IDEAS` env var (default `1` = sequential, so existing
+behavior is byte-for-byte unchanged).
+
+### What changed
+
+**`last_second.py`**
+
+- New `MAX_PARALLEL_IDEAS` constant (`max(1, int(env))`, default `1`) plus an
+  entry in the module docstring and README env-var table.
+- `process_provider()` now pops a *batch* of up to `MAX_PARALLEL_IDEAS` ideas
+  per loop iteration and runs them concurrently via a `ThreadPoolExecutor`
+  (`subprocess.run` per idea releases the GIL, so threads give real wall-clock
+  parallelism). The shared time budget, usage-cap gating, limit-requeue/backoff
+  handling, and window re-check between batches are all preserved. With the
+  default of `1`, each "batch" is a single idea and the path collapses to the
+  original sequential loop (no thread pool used).
+- Concurrency-safety for the shared state files: a module-level `_FILE_LOCK`
+  (`threading.RLock`) now guards every queue/retry/done-log mutation
+  (`pop_idea`, `requeue_idea`, `requeue_idea_bottom`, `bump_retry`,
+  `clear_retry`, `mark_done`) so parallel `run_idea` workers can't clobber each
+  other's writes.
+- `run_idea()` now picks a collision-free run directory (appends `-2`, `-3`, …)
+  when two concurrent runs share the same second-and-slug timestamp, instead of
+  crashing on `FileExistsError`.
+- `plan_provider()` (the `plan` dry-run) mirrors the new timing: it groups the
+  queue into batches of `MAX_PARALLEL_IDEAS` and charges one budget's worth of
+  wall-clock per batch, so the predicted cutoff matches what the real loop would
+  do. At the default of `1` this is identical to the previous per-idea estimate.
+
+### Behavior / compatibility
+
+- Default unchanged: `MAX_PARALLEL_IDEAS=1` reproduces the exact prior
+  sequential behavior, including all existing `plan`/queue tests.
+- To run, e.g., three ideas at once near a reset: `MAX_PARALLEL_IDEAS=3`.
+
+> Note: as with the prior entry, the environment's permission policy blocked
+> running Python/pytest here, so the change was verified by inspection against
+> the existing tests (default `MAX_PARALLEL_IDEAS=1` keeps `plan_provider`
+> output identical). Run `python -m pytest -q` to confirm.

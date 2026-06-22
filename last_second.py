@@ -37,6 +37,8 @@ Trigger conditions (env-overridable):
                                       largest completed historical block
     IDEA_TIMEOUT       default 540  - max seconds per idea run (also capped
                                       by the time remaining in the block)
+    MAX_PARALLEL_IDEAS default 1    - run up to this many independent ideas
+                                      concurrently per check (1 = sequential)
     CHECK_INTERVAL     default 60   - watch-mode polling interval (seconds)
     CLAUDE_FLAGS       default "--permission-mode acceptEdits"
 
@@ -92,9 +94,11 @@ import shutil
 import subprocess
 import sys
 import textwrap
+import threading
 import time
 import urllib.error
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
@@ -114,6 +118,7 @@ THRESHOLD_MINUTES = float(os.getenv("THRESHOLD_MINUTES", "45"))
 MAX_USAGE_PERCENT = float(os.getenv("MAX_USAGE_PERCENT", "95"))
 TOKEN_LIMIT = os.getenv("TOKEN_LIMIT", "auto")
 IDEA_TIMEOUT = int(os.getenv("IDEA_TIMEOUT", "540"))
+MAX_PARALLEL_IDEAS = max(1, int(os.getenv("MAX_PARALLEL_IDEAS", "1")))  # ideas run concurrently per check
 MAX_IDEA_RETRIES = int(os.getenv("MAX_IDEA_RETRIES", "2"))  # timeout requeues before giving up
 REFILL_MINUTES = float(os.getenv("REFILL_MINUTES", "60"))  # auto-pull a suggestion when idle queue & <= this many min left
 CHECK_INTERVAL = int(os.getenv("CHECK_INTERVAL", "60"))
@@ -627,6 +632,11 @@ def clear_backoff(path: "Path | None" = None) -> None:
 
 # ---------- idea queue ----------
 
+# Serializes mutations of the shared state files (queue, retry counts, done log)
+# so concurrent run_idea workers under MAX_PARALLEL_IDEAS don't lose writes.
+_FILE_LOCK = threading.RLock()
+
+
 def pending_ideas() -> list[str]:
     if not IDEAS_FILE.exists():
         return []
@@ -636,30 +646,33 @@ def pending_ideas() -> list[str]:
 
 def pop_idea() -> str | None:
     """Remove and return the first pending idea, preserving comments."""
-    if not IDEAS_FILE.exists():
+    with _FILE_LOCK:
+        if not IDEAS_FILE.exists():
+            return None
+        lines = IDEAS_FILE.read_text().splitlines()
+        for i, ln in enumerate(lines):
+            if ln.strip() and not ln.strip().startswith("#"):
+                idea = ln.strip()
+                del lines[i]
+                IDEAS_FILE.write_text("\n".join(lines) + ("\n" if lines else ""))
+                return idea
         return None
-    lines = IDEAS_FILE.read_text().splitlines()
-    for i, ln in enumerate(lines):
-        if ln.strip() and not ln.strip().startswith("#"):
-            idea = ln.strip()
-            del lines[i]
-            IDEAS_FILE.write_text("\n".join(lines) + ("\n" if lines else ""))
-            return idea
-    return None
 
 
 def requeue_idea(idea: str) -> None:
     """Put an idea back at the top of the queue (it never really ran)."""
-    existing = IDEAS_FILE.read_text() if IDEAS_FILE.exists() else ""
-    IDEAS_FILE.write_text(idea + "\n" + existing)
+    with _FILE_LOCK:
+        existing = IDEAS_FILE.read_text() if IDEAS_FILE.exists() else ""
+        IDEAS_FILE.write_text(idea + "\n" + existing)
 
 
 def requeue_idea_bottom(idea: str) -> None:
     """Put an idea back at the bottom so it doesn't block the rest of the queue."""
-    existing = IDEAS_FILE.read_text() if IDEAS_FILE.exists() else ""
-    if existing and not existing.endswith("\n"):
-        existing += "\n"
-    IDEAS_FILE.write_text(existing + idea + "\n")
+    with _FILE_LOCK:
+        existing = IDEAS_FILE.read_text() if IDEAS_FILE.exists() else ""
+        if existing and not existing.endswith("\n"):
+            existing += "\n"
+        IDEAS_FILE.write_text(existing + idea + "\n")
 
 
 def _load_retries() -> dict:
@@ -676,16 +689,18 @@ def _load_retries() -> dict:
 
 def bump_retry(idea: str) -> int:
     """Increment and return the timeout-retry count for an idea."""
-    counts = _load_retries()
-    counts[idea] = counts.get(idea, 0) + 1
-    RETRIES_FILE.write_text(json.dumps(counts))
-    return counts[idea]
+    with _FILE_LOCK:
+        counts = _load_retries()
+        counts[idea] = counts.get(idea, 0) + 1
+        RETRIES_FILE.write_text(json.dumps(counts))
+        return counts[idea]
 
 
 def clear_retry(idea: str) -> None:
-    counts = _load_retries()
-    if counts.pop(idea, None) is not None:
-        RETRIES_FILE.write_text(json.dumps(counts))
+    with _FILE_LOCK:
+        counts = _load_retries()
+        if counts.pop(idea, None) is not None:
+            RETRIES_FILE.write_text(json.dumps(counts))
 
 
 # ---------- suggestion auto-refill ----------
@@ -909,7 +924,7 @@ def refill_from_suggestions() -> str | None:
 
 
 def mark_done(idea: str, status: str, run_dir: Path) -> None:
-    with DONE_FILE.open("a") as f:
+    with _FILE_LOCK, DONE_FILE.open("a") as f:
         f.write(f"{dt.datetime.now():%Y-%m-%d %H:%M} [{status}] {idea} -> {run_dir.name}\n")
 
 
@@ -1047,8 +1062,16 @@ def provider_by_name(name: str) -> Provider:
 
 
 def run_idea(provider: Provider, idea: str, time_budget_s: int) -> str:
-    run_dir = RUNS_DIR / f"{dt.datetime.now():%Y%m%d-%H%M%S}-{slugify(idea)}"
-    run_dir.mkdir(parents=True)
+    base = RUNS_DIR / f"{dt.datetime.now():%Y%m%d-%H%M%S}-{slugify(idea)}"
+    # Under MAX_PARALLEL_IDEAS>1 two runs can share a second (and slug); keep dirs unique.
+    run_dir, suffix = base, 1
+    while True:
+        try:
+            run_dir.mkdir(parents=True)
+            break
+        except FileExistsError:
+            suffix += 1
+            run_dir = base.with_name(f"{base.name}-{suffix}")
     log(f"[{provider.name}] Running idea in {run_dir.name} (budget {time_budget_s}s): {idea}")
 
     cmd = provider.build_cmd(idea)
@@ -1261,14 +1284,32 @@ def process_provider(provider: Provider) -> bool:
             log(f"[{provider.name}] Usage {percent:.1f}% >= {provider.max_usage_percent:g}% "
                 f"- not spending more.")
             break
-        idea = pop_idea()
-        if idea is None:
+
+        # Pop a batch of independent ideas to run concurrently. MAX_PARALLEL_IDEAS=1
+        # collapses to the original one-at-a-time behavior.
+        batch = []
+        for _ in range(MAX_PARALLEL_IDEAS):
+            idea = pop_idea()
+            if idea is None:
+                break
+            batch.append(idea)
+        if not batch:
             log(f"[{provider.name}] Idea queue is empty.")
             break
+
         budget = min(IDEA_TIMEOUT, max(60, int(minutes_left * 60)))
-        status = run_idea(provider, idea, budget)
+        if len(batch) == 1:
+            statuses = [run_idea(provider, batch[0], budget)]
+        else:
+            log(f"[{provider.name}] Running {len(batch)} ideas concurrently "
+                f"(MAX_PARALLEL_IDEAS={MAX_PARALLEL_IDEAS}).")
+            with ThreadPoolExecutor(max_workers=len(batch)) as pool:
+                # Preserve batch order in the returned statuses for stable logging.
+                statuses = list(pool.map(
+                    lambda i: run_idea(provider, i, budget), batch))
         did_work = True
-        if status == "limit-requeued":
+
+        if any(s == "limit-requeued" for s in statuses):
             reset_at = provider.reset_of(active) or now
             set_backoff(reset_at, provider.backoff_file)
             log(f"[{provider.name}] Usage limit hit; idea re-queued. Backing off until the "
@@ -1328,19 +1369,25 @@ def plan_provider(provider: Provider) -> dict:
 
     # Triggered. Walk the queue the way process_provider would, estimating how
     # many ideas fit before the window closes. Time-budget sizing mirrors the
-    # real loop: budget = min(IDEA_TIMEOUT, max(60, minutes_left*60)).
+    # real loop: budget = min(IDEA_TIMEOUT, max(60, minutes_left*60)). Ideas run
+    # MAX_PARALLEL_IDEAS at a time, so a batch consumes one budget's worth of
+    # wall-clock no matter how many ideas it holds.
     plan["reason"] = "triggered: would process the queue"
     sim_minutes = minutes_left
     ideas = pending_ideas()
     if not ideas:
         plan["reason"] = "triggered, but the idea queue is empty"
-    for idea in ideas:
+    batches = [ideas[i:i + MAX_PARALLEL_IDEAS]
+               for i in range(0, len(ideas), MAX_PARALLEL_IDEAS)]
+    for batch in batches:
         if sim_minutes <= 0:
-            plan["skipped"].append({"idea": idea, "why": "window would close first"})
+            for idea in batch:
+                plan["skipped"].append({"idea": idea, "why": "window would close first"})
             continue
         budget_s = min(IDEA_TIMEOUT, max(60, int(sim_minutes * 60)))
-        plan["would_run"].append({"idea": idea, "budget_s": budget_s})
-        sim_minutes -= budget_s / 60
+        for idea in batch:
+            plan["would_run"].append({"idea": idea, "budget_s": budget_s})
+        sim_minutes -= budget_s / 60  # a parallel batch costs one budget of wall-clock
     return plan
 
 
