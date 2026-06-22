@@ -251,7 +251,12 @@ Add ideas by appending lines to `ideas.txt` (top idea runs first). Each run:
 | `AUTO_LIMIT_TTL` | `600` | Seconds to reuse the cached auto TOKEN_LIMIT before rescanning ccusage history; `0` = always recompute |
 | `IDEA_TIMEOUT` | `540` | Max seconds per idea (also capped by time left) |
 | `MAX_PARALLEL_IDEAS` | `1` | Run up to this many independent ideas concurrently per check (`1` = sequential) |
-| `MAX_IDEA_RETRIES` | `2` | Times a timed-out idea is re-queued before giving up |
+| `MAX_IDEA_RETRIES` | `2` | Times a failed idea (timeout, or error when `RETRY_ON_ERROR`) is re-queued before giving up |
+| `RETRY_ON_ERROR` | `1` | Auto-retry ideas that fail with an ordinary nonzero exit (not just timeouts); `0` marks them done immediately |
+| `RETRY_BACKOFF_BASE` | `300` | Seconds to hold a failed idea out of rotation before its 1st retry (grows exponentially per attempt) |
+| `RETRY_BACKOFF_FACTOR` | `2` | Geometric growth of the backoff delay per attempt |
+| `RETRY_BACKOFF_MAX` | `3600` | Cap on a single retry backoff delay (seconds) |
+| `RETRY_BACKOFF_JITTER` | `0.1` | ± fraction of random jitter applied to each backoff to avoid retry alignment |
 | `REFILL_MINUTES` | `60` | When the queue is empty and ≤ this many min remain, auto-pull a random idea from `IDEAS_SUGGESTIONS.md` |
 | `SUGGESTIONS_FILE` | `../IDEAS_SUGGESTIONS.md` | Source of suggestions for auto-refill |
 | `CHECK_INTERVAL` | `60` | Watch-mode poll interval (seconds) |

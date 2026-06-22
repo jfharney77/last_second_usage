@@ -65,6 +65,18 @@ Trigger conditions (env-overridable):
     CHECK_INTERVAL     default 60   - watch-mode polling interval (seconds)
     CLAUDE_FLAGS       default "--permission-mode acceptEdits"
 
+Smart retry with exponential backoff:
+    A failed idea is re-queued at the bottom but held out of rotation for an
+    exponentially growing delay, so one flapping idea can't burn the window on
+    instant retries while other ideas keep flowing. Timeouts always retry;
+    ordinary nonzero exits retry when RETRY_ON_ERROR is on. After
+    MAX_IDEA_RETRIES the idea is recorded as "<kind>-gaveup".
+    RETRY_ON_ERROR       default 1    - retry ordinary nonzero-exit failures too
+    RETRY_BACKOFF_BASE   default 300  - seconds before the 1st retry
+    RETRY_BACKOFF_FACTOR default 2    - geometric growth per attempt
+    RETRY_BACKOFF_MAX    default 3600 - cap on a single backoff (seconds)
+    RETRY_BACKOFF_JITTER default 0.1  - +/- fraction of jitter on each backoff
+
 Run-completion notifier (optional; off unless WEBHOOK_URL is set):
     WEBHOOK_URL        default ""   - POST a JSON payload here when a run finishes.
                                       A Slack incoming-webhook URL (contains
@@ -162,7 +174,8 @@ DONE_FILE = BASE_DIR / "ideas_done.txt"
 RUNS_DIR = BASE_DIR / "runs"
 BACKOFF_FILE = BASE_DIR / ".limit_backoff"  # persists "wait until window reset" across checks (Claude)
 COPILOT_BACKOFF_FILE = BASE_DIR / ".limit_backoff_copilot"  # same, for the Copilot provider
-RETRIES_FILE = BASE_DIR / ".idea_retries.json"  # per-idea timeout retry counts
+RETRIES_FILE = BASE_DIR / ".idea_retries.json"  # per-idea retry counts (timeout + error)
+RETRY_BACKOFF_FILE = BASE_DIR / ".idea_retry_backoff.json"  # per-idea "don't retry until" timestamps
 PRESETS_FILE = BASE_DIR / ".run_presets.json"  # named, saved snapshots of the idea queue
 TOKEN_CACHE_FILE = BASE_DIR / ".token_cache.json"  # cached token limit + age
 PAUSE_FILE = BASE_DIR / ".paused"  # when present, check skips processing
@@ -173,7 +186,18 @@ MAX_USAGE_PERCENT = float(os.getenv("MAX_USAGE_PERCENT", "95"))
 TOKEN_LIMIT = os.getenv("TOKEN_LIMIT", "auto")
 IDEA_TIMEOUT = int(os.getenv("IDEA_TIMEOUT", "540"))
 MAX_PARALLEL_IDEAS = max(1, int(os.getenv("MAX_PARALLEL_IDEAS", "1")))  # ideas run concurrently per check
-MAX_IDEA_RETRIES = int(os.getenv("MAX_IDEA_RETRIES", "2"))  # timeout requeues before giving up
+MAX_IDEA_RETRIES = int(os.getenv("MAX_IDEA_RETRIES", "2"))  # retry requeues before giving up
+# Smart retry with exponential backoff. A retryable failure (timeout, or an
+# ordinary nonzero exit when RETRY_ON_ERROR is on) is requeued at the bottom but
+# held back from re-running until a delay has passed, so a flapping idea doesn't
+# burn the whole window on instant retries. The delay grows geometrically per
+# attempt: delay = min(RETRY_BACKOFF_MAX, RETRY_BACKOFF_BASE * FACTOR**(attempt-1)),
+# nudged by +/- RETRY_BACKOFF_JITTER to avoid thundering-herd alignment.
+RETRY_ON_ERROR = os.getenv("RETRY_ON_ERROR", "1") not in ("0", "false", "False", "")
+RETRY_BACKOFF_BASE = float(os.getenv("RETRY_BACKOFF_BASE", "300"))   # seconds before the 1st retry
+RETRY_BACKOFF_FACTOR = float(os.getenv("RETRY_BACKOFF_FACTOR", "2"))  # geometric growth per attempt
+RETRY_BACKOFF_MAX = float(os.getenv("RETRY_BACKOFF_MAX", "3600"))    # cap on a single backoff (seconds)
+RETRY_BACKOFF_JITTER = float(os.getenv("RETRY_BACKOFF_JITTER", "0.1"))  # +/- fraction of jitter
 REFILL_MINUTES = float(os.getenv("REFILL_MINUTES", "60"))  # auto-pull a suggestion when idle queue & <= this many min left
 CHECK_INTERVAL = int(os.getenv("CHECK_INTERVAL", "60"))
 # How long an auto-derived TOKEN_LIMIT (the peak of completed blocks) may be
@@ -832,6 +856,113 @@ def clear_retry(idea: str) -> None:
         counts = _load_retries()
         if counts.pop(idea, None) is not None:
             RETRIES_FILE.write_text(json.dumps(counts))
+        clear_retry_backoff(idea)
+
+
+# ---------- per-idea retry backoff ----------
+# Distinct from the window-level limit backoff (BACKOFF_FILE): this holds an
+# individual failing idea out of the run rotation for an exponentially growing
+# delay, while letting other ideas keep flowing.
+
+def _retry_delay(attempt: int) -> float:
+    """Seconds to wait before a given retry attempt (1-based), exponentially
+    growing, capped, and jittered so retries don't all realign on one tick."""
+    raw = RETRY_BACKOFF_BASE * (RETRY_BACKOFF_FACTOR ** max(0, attempt - 1))
+    delay = min(RETRY_BACKOFF_MAX, raw)
+    if RETRY_BACKOFF_JITTER:
+        delay *= 1 + random.uniform(-RETRY_BACKOFF_JITTER, RETRY_BACKOFF_JITTER)
+    return max(0.0, delay)
+
+
+def _load_retry_backoff() -> dict:
+    if not RETRY_BACKOFF_FILE.exists():
+        return {}
+    try:
+        data = json.loads(RETRY_BACKOFF_FILE.read_text())
+    except (ValueError, OSError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def set_retry_backoff(idea: str, until: dt.datetime) -> None:
+    """Record that `idea` must not be retried before `until` (UTC)."""
+    with _FILE_LOCK:
+        data = _load_retry_backoff()
+        data[idea] = until.isoformat()
+        RETRY_BACKOFF_FILE.write_text(json.dumps(data))
+
+
+def clear_retry_backoff(idea: str) -> None:
+    with _FILE_LOCK:
+        data = _load_retry_backoff()
+        if data.pop(idea, None) is not None:
+            RETRY_BACKOFF_FILE.write_text(json.dumps(data))
+
+
+def retry_ready_at(idea: str) -> "dt.datetime | None":
+    """Earliest time `idea` may run again, or None if it is not backed off."""
+    raw = _load_retry_backoff().get(idea)
+    if not raw:
+        return None
+    try:
+        return dt.datetime.fromisoformat(raw)
+    except (ValueError, TypeError):
+        # A garbled timestamp must never pin an idea off forever.
+        return None
+
+
+def idea_in_backoff(idea: str, now: "dt.datetime | None" = None) -> bool:
+    """Whether `idea` is currently held back by retry backoff."""
+    ready = retry_ready_at(idea)
+    if ready is None:
+        return False
+    return (now or dt.datetime.now(dt.timezone.utc)) < ready
+
+
+def schedule_retry(idea: str) -> "tuple[int, dt.datetime | None]":
+    """Record one more failed attempt for `idea` and, if it has retries left,
+    requeue it at the bottom behind an exponential backoff. Returns
+    (attempt, ready_at) where ready_at is None once retries are exhausted."""
+    attempt = bump_retry(idea)
+    if attempt > MAX_IDEA_RETRIES:
+        clear_retry(idea)  # also clears any pending backoff
+        return attempt, None
+    ready_at = dt.datetime.now(dt.timezone.utc) + dt.timedelta(seconds=_retry_delay(attempt))
+    set_retry_backoff(idea, ready_at)
+    requeue_idea_bottom(idea)
+    return attempt, ready_at
+
+
+def pop_ready_idea(now: "dt.datetime | None" = None) -> "str | None":
+    """Pop the first pending idea that is not currently in retry backoff,
+    preserving comments and the relative order of backed-off ideas. Returns None
+    when the queue is empty or every pending idea is still backed off."""
+    now = now or dt.datetime.now(dt.timezone.utc)
+    with _FILE_LOCK:
+        if not IDEAS_FILE.exists():
+            return None
+        backoff = _load_retry_backoff()  # read once; the queue scan can be long
+
+        def _backed_off(idea: str) -> bool:
+            raw = backoff.get(idea)
+            if not raw:
+                return False
+            try:
+                return now < dt.datetime.fromisoformat(raw)
+            except (ValueError, TypeError):
+                return False  # garbled timestamp never pins an idea off
+
+        lines = IDEAS_FILE.read_text().splitlines()
+        for i, ln in enumerate(lines):
+            stripped = ln.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            if _backed_off(stripped):
+                continue
+            del lines[i]
+            IDEAS_FILE.write_text("\n".join(lines) + ("\n" if lines else ""))
+            return stripped
+        return None
 
 
 # ---------- suggestion auto-refill ----------
@@ -1591,16 +1722,21 @@ def run_idea(provider: Provider, idea: str, time_budget_s: int, _is_fallback: bo
             log(f"[{fb.name}] Fallback also failed ({fb_status}); "
                 f"falling back to primary handling for [{provider.name}] {status}.")
 
+    # Decide whether this outcome is a candidate for smart retry. Timeouts always
+    # are; ordinary nonzero exits are only when RETRY_ON_ERROR is on (rate-limit
+    # requeues and the "ok" path are handled separately).
     if status == "limit-requeued":
         requeue_idea(idea)  # not the idea's fault; retry as soon as the window allows
-    elif status == "timeout":
-        attempt = bump_retry(idea)
-        if attempt <= MAX_IDEA_RETRIES:
-            requeue_idea_bottom(idea)
-            status = f"timeout-requeued ({attempt}/{MAX_IDEA_RETRIES})"
+    elif status == "timeout" or (RETRY_ON_ERROR and status.startswith("exit-")):
+        kind = "timeout" if status == "timeout" else "error"
+        attempt, ready_at = schedule_retry(idea)
+        if ready_at is not None:
+            wait = max(0, int((ready_at - dt.datetime.now(dt.timezone.utc)).total_seconds()))
+            status = f"{kind}-requeued ({attempt}/{MAX_IDEA_RETRIES}, backoff {wait}s)"
+            log(f"[{provider.name}] {kind} on idea; retry {attempt}/{MAX_IDEA_RETRIES} "
+                f"backing off ~{wait}s (ready {ready_at.astimezone():%H:%M:%S}).")
         else:
-            clear_retry(idea)
-            status = "timeout-gaveup"
+            status = f"{kind}-gaveup"
     elif status == "ok":
         clear_retry(idea)
     mark_done(idea, status, run_dir)
@@ -1801,12 +1937,18 @@ def process_provider(provider: Provider) -> bool:
         # collapses to the original one-at-a-time behavior.
         batch = []
         for _ in range(MAX_PARALLEL_IDEAS):
-            idea = pop_idea()
+            idea = pop_ready_idea()
             if idea is None:
                 break
             batch.append(idea)
         if not batch:
-            log(f"[{provider.name}] Idea queue is empty.")
+            # Either the queue is empty, or every pending idea is still serving a
+            # retry backoff. Distinguish so the logs aren't misleading.
+            if pending_ideas():
+                log(f"[{provider.name}] All pending ideas are in retry backoff; "
+                    f"nothing ready to run this check.")
+            else:
+                log(f"[{provider.name}] Idea queue is empty.")
             break
 
         budget = min(IDEA_TIMEOUT, max(60, int(minutes_left * 60)))
@@ -1886,9 +2028,18 @@ def plan_provider(provider: Provider) -> dict:
     # wall-clock no matter how many ideas it holds.
     plan["reason"] = "triggered: would process the queue"
     sim_minutes = minutes_left
-    ideas = pending_ideas()
+    # Ideas still serving a retry backoff would be skipped by pop_ready_idea, so
+    # the dry-run reflects that rather than promising a run that won't happen.
+    ideas = []
+    for idea in pending_ideas():
+        if idea_in_backoff(idea, now):
+            ready = retry_ready_at(idea)
+            plan["skipped"].append({"idea": idea,
+                                    "why": f"retry backoff until {ready.astimezone():%H:%M:%S}"})
+        else:
+            ideas.append(idea)
     if not ideas:
-        plan["reason"] = "triggered, but the idea queue is empty"
+        plan["reason"] = "triggered, but no ideas are ready to run"
     batches = [ideas[i:i + MAX_PARALLEL_IDEAS]
                for i in range(0, len(ideas), MAX_PARALLEL_IDEAS)]
     for batch in batches:

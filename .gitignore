@@ -4,6 +4,7 @@ watch.log
 .limit_backoff
 .limit_backoff_copilot
 .idea_retries.json
+.idea_retry_backoff.json
 .token_cache.json
 .paused
 .run_presets.json

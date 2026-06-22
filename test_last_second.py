@@ -67,6 +67,7 @@ def state_files(monkeypatch, tmp_path):
     paths = {
         "BACKOFF_FILE": tmp_path / ".limit_backoff",
         "RETRIES_FILE": tmp_path / ".idea_retries.json",
+        "RETRY_BACKOFF_FILE": tmp_path / ".idea_retry_backoff.json",
         "IDEAS_FILE": tmp_path / "ideas.txt",
         "DONE_FILE": tmp_path / "ideas_done.txt",
         "SUGGESTIONS_FILE": tmp_path / "IDEAS_SUGGESTIONS.md",
@@ -405,6 +406,124 @@ def test_retry_non_dict_payload_recovers(state_files):
     state_files["RETRIES_FILE"].write_text(json.dumps([1, 2, 3]))
     assert ls.bump_retry("idea A") == 1
     ls.clear_retry("idea A")  # must not raise on recovered counter
+
+
+# ---------- smart retry with exponential backoff ----------
+
+def test_retry_delay_grows_and_caps(monkeypatch):
+    monkeypatch.setattr(ls, "RETRY_BACKOFF_BASE", 100.0)
+    monkeypatch.setattr(ls, "RETRY_BACKOFF_FACTOR", 2.0)
+    monkeypatch.setattr(ls, "RETRY_BACKOFF_MAX", 500.0)
+    monkeypatch.setattr(ls, "RETRY_BACKOFF_JITTER", 0.0)  # deterministic
+    assert ls._retry_delay(1) == 100.0   # base
+    assert ls._retry_delay(2) == 200.0   # x2
+    assert ls._retry_delay(3) == 400.0   # x4
+    assert ls._retry_delay(4) == 500.0   # capped (would be 800)
+
+
+def test_retry_delay_jitter_stays_in_band(monkeypatch):
+    monkeypatch.setattr(ls, "RETRY_BACKOFF_BASE", 100.0)
+    monkeypatch.setattr(ls, "RETRY_BACKOFF_FACTOR", 1.0)
+    monkeypatch.setattr(ls, "RETRY_BACKOFF_MAX", 1e9)
+    monkeypatch.setattr(ls, "RETRY_BACKOFF_JITTER", 0.1)
+    for _ in range(50):
+        assert 90.0 <= ls._retry_delay(1) <= 110.0
+
+
+def test_retry_backoff_round_trip(state_files):
+    idea = "flaky idea"
+    assert ls.retry_ready_at(idea) is None
+    assert not ls.idea_in_backoff(idea)
+    until = dt.datetime.now(dt.timezone.utc) + dt.timedelta(seconds=120)
+    ls.set_retry_backoff(idea, until)
+    assert ls.idea_in_backoff(idea)
+    assert ls.retry_ready_at(idea) == until
+    ls.clear_retry_backoff(idea)
+    assert ls.retry_ready_at(idea) is None
+
+
+def test_retry_backoff_corrupt_recovers(state_files):
+    state_files["RETRY_BACKOFF_FILE"].write_text("{ not json")
+    assert ls.retry_ready_at("x") is None          # never crashes
+    assert not ls.idea_in_backoff("x")
+
+
+def test_schedule_retry_requeues_with_backoff(state_files, monkeypatch):
+    monkeypatch.setattr(ls, "MAX_IDEA_RETRIES", 2)
+    monkeypatch.setattr(ls, "RETRY_BACKOFF_JITTER", 0.0)
+    monkeypatch.setattr(ls, "RETRY_BACKOFF_BASE", 60.0)
+    state_files["IDEAS_FILE"].write_text("")
+    idea = "do a thing"
+
+    attempt, ready_at = ls.schedule_retry(idea)
+    assert attempt == 1 and ready_at is not None
+    assert idea in ls.pending_ideas()              # requeued at bottom
+    assert ls.idea_in_backoff(idea)                # and held back
+
+    attempt, ready_at = ls.schedule_retry(idea)
+    assert attempt == 2 and ready_at is not None
+
+    # Third failure exhausts retries: not requeued, all state cleared.
+    state_files["IDEAS_FILE"].write_text("")
+    attempt, ready_at = ls.schedule_retry(idea)
+    assert attempt == 3 and ready_at is None
+    assert idea not in ls.pending_ideas()
+    assert ls.retry_ready_at(idea) is None
+
+
+def test_pop_ready_idea_skips_backed_off(state_files):
+    state_files["IDEAS_FILE"].write_text("idea A\nidea B\nidea C\n")
+    future = dt.datetime.now(dt.timezone.utc) + dt.timedelta(hours=1)
+    ls.set_retry_backoff("idea A", future)
+    # A is still cooling down, so B is served first; A stays queued.
+    assert ls.pop_ready_idea() == "idea B"
+    assert "idea A" in ls.pending_ideas()
+    assert ls.pop_ready_idea() == "idea C"
+    # Only the backed-off idea remains -> nothing ready.
+    assert ls.pop_ready_idea() is None
+    assert ls.pending_ideas() == ["idea A"]
+
+
+def test_pop_ready_idea_serves_after_backoff_expires(state_files):
+    state_files["IDEAS_FILE"].write_text("idea A\n")
+    past = dt.datetime.now(dt.timezone.utc) - dt.timedelta(seconds=1)
+    ls.set_retry_backoff("idea A", past)  # already elapsed
+    assert ls.pop_ready_idea() == "idea A"
+
+
+def test_run_idea_retries_error_with_backoff(run_idea_env, monkeypatch):
+    monkeypatch.setattr(ls, "FALLBACK_ENABLED", False)
+    monkeypatch.setattr(ls, "RETRY_ON_ERROR", True)
+    monkeypatch.setattr(ls, "MAX_IDEA_RETRIES", 2)
+    monkeypatch.setattr(ls.subprocess, "run",
+                        lambda cmd, **kw: _proc(stdout="SyntaxError: nope", returncode=1))
+    status = ls.run_idea(ls.CLAUDE_PROVIDER, "buggy idea", 30)
+
+    assert status.startswith("error-requeued (1/2")
+    assert "buggy idea" in ls.pending_ideas()           # requeued for another try
+    assert ls.idea_in_backoff("buggy idea")             # behind a backoff
+    done = (run_idea_env / "ideas_done.txt").read_text()
+    assert "error-requeued" in done
+
+
+def test_run_idea_error_gives_up_after_max_retries(run_idea_env, monkeypatch):
+    monkeypatch.setattr(ls, "FALLBACK_ENABLED", False)
+    monkeypatch.setattr(ls, "RETRY_ON_ERROR", True)
+    monkeypatch.setattr(ls, "MAX_IDEA_RETRIES", 2)
+    monkeypatch.setattr(ls, "RETRY_BACKOFF_BASE", 0.0)
+    monkeypatch.setattr(ls.subprocess, "run",
+                        lambda cmd, **kw: _proc(stdout="boom", returncode=1))
+
+    statuses = []
+    for _ in range(3):
+        (run_idea_env / "ideas.txt").write_text("")  # caller pops before each run
+        statuses.append(ls.run_idea(ls.CLAUDE_PROVIDER, "doomed idea", 30))
+
+    assert statuses[0].startswith("error-requeued (1/2")
+    assert statuses[1].startswith("error-requeued (2/2")
+    assert statuses[2] == "error-gaveup"
+    assert "doomed idea" not in ls.pending_ideas()      # not requeued after give-up
+    assert ls.retry_ready_at("doomed idea") is None     # state cleared
 
 
 # ---------- completed_ideas parsing ----------
@@ -765,6 +884,7 @@ def run_idea_env(monkeypatch, tmp_path):
     monkeypatch.setattr(ls, "DONE_FILE", tmp_path / "ideas_done.txt")
     monkeypatch.setattr(ls, "IDEAS_FILE", tmp_path / "ideas.txt")
     monkeypatch.setattr(ls, "RETRIES_FILE", tmp_path / ".idea_retries.json")
+    monkeypatch.setattr(ls, "RETRY_BACKOFF_FILE", tmp_path / ".idea_retry_backoff.json")
     monkeypatch.setattr(ls, "WEBHOOK_URL", "")  # no real notifications
     monkeypatch.setattr(ls, "find_tool", lambda name: name)
     return tmp_path
@@ -792,6 +912,7 @@ def test_run_idea_falls_back_on_server_error(run_idea_env, monkeypatch):
 
 def test_run_idea_no_fallback_when_disabled(run_idea_env, monkeypatch):
     monkeypatch.setattr(ls, "FALLBACK_ENABLED", False)
+    monkeypatch.setattr(ls, "RETRY_ON_ERROR", False)  # isolate: no error retry here
     calls = []
 
     def fake_run(cmd, **kwargs):

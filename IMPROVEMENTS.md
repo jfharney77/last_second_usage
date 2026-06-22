@@ -925,3 +925,92 @@ additive and isolated (no existing function signatures or behavior changed; all
 new code is gated behind `DATADOG_API_KEY`), and no existing test references the
 command list or help text. Run `python3 -m pytest test_last_second.py -q` and
 `python3 last_second.py datadog-test` to confirm locally.
+
+## Smart retry with exponential backoff
+
+Auto-retry failed ideas, but space the retries out so one flapping idea can't
+burn the whole near-reset window on instant re-runs.
+
+### What changed (behavior)
+
+Before, only **timeouts** were retried, and they were re-queued at the bottom
+with *no delay* — they could be re-attempted on the very next check. An ordinary
+nonzero exit (`exit-N`) was marked done and **never** retried, so a transient
+failure (a flaky tool, a momentary network blip) permanently lost the idea.
+
+Now a failed idea is re-queued at the bottom **and held out of the run rotation
+for an exponentially growing delay**:
+
+- **Timeouts** always retry (as before, now with backoff).
+- **Ordinary nonzero exits** retry too, when `RETRY_ON_ERROR` is on (default).
+- Each attempt's delay is `min(RETRY_BACKOFF_MAX, RETRY_BACKOFF_BASE *
+  RETRY_BACKOFF_FACTOR**(attempt-1))`, nudged by ± `RETRY_BACKOFF_JITTER` so
+  many failing ideas don't all re-align on one tick.
+- After `MAX_IDEA_RETRIES` the idea is recorded as `timeout-gaveup` /
+  `error-gaveup` and dropped, exactly like the old timeout give-up path.
+
+While an idea is "cooling down", **other ideas keep flowing** — the run loop
+simply skips backed-off ideas and picks the next ready one. The `plan` dry-run
+mirrors this, listing cooling-down ideas under *skipped* with their ready time.
+
+This is distinct from the existing **limit backoff** (window-level: "wait until
+the quota window resets") and the **multi-provider fallback** (try a 5xx/limit
+failure on a second provider). Those still run first; smart retry is the
+fallback for failures that are the idea's own (timeouts, plain errors).
+
+### Configuration (env vars, all optional)
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `RETRY_ON_ERROR` | `1` | Retry ordinary nonzero-exit failures (not just timeouts); `0` marks them done immediately (old behavior) |
+| `RETRY_BACKOFF_BASE` | `300` | Seconds before the 1st retry |
+| `RETRY_BACKOFF_FACTOR` | `2` | Geometric growth per attempt |
+| `RETRY_BACKOFF_MAX` | `3600` | Cap on a single backoff delay (seconds) |
+| `RETRY_BACKOFF_JITTER` | `0.1` | ± fraction of random jitter per backoff |
+
+`MAX_IDEA_RETRIES` (default `2`) now bounds both timeout and error retries.
+
+### Implementation
+
+- New state file `.idea_retry_backoff.json` (`last_second.py` ~L166): maps idea
+  → "don't retry until" ISO timestamp. Kept separate from `.idea_retries.json`
+  (the per-idea count) so the existing count format/tests are untouched. Added
+  to `.gitignore`.
+- New config block (~L177–189): `RETRY_ON_ERROR`, `RETRY_BACKOFF_BASE/_FACTOR/
+  _MAX/_JITTER`.
+- New helpers next to the retry counter: `_retry_delay` (exponential + jitter +
+  cap), `_load_retry_backoff`, `set_retry_backoff`, `clear_retry_backoff`,
+  `retry_ready_at`, `idea_in_backoff`, `schedule_retry` (the orchestrator:
+  bump count → give up or set backoff + requeue bottom), and `pop_ready_idea`
+  (pops the first pending idea **not** currently in backoff). `clear_retry` now
+  also clears any pending backoff for the idea.
+- `run_idea`: the timeout branch and (when `RETRY_ON_ERROR`) the `exit-N` branch
+  both route through `schedule_retry`; status strings become
+  `<kind>-requeued (n/N, backoff Ns)` or `<kind>-gaveup`.
+- `process_provider`: the batch loop pops via `pop_ready_idea` and logs
+  "all pending ideas are in retry backoff" when the queue is non-empty but
+  nothing is ready.
+- `plan_provider`: backed-off ideas are moved to `skipped` with a "retry
+  backoff until HH:MM:SS" reason so the dry-run matches reality.
+
+All stdlib (`random`, `datetime`, `json`) — no new dependency.
+
+### Tests
+
+Added to `test_last_second.py` (and wired `RETRY_BACKOFF_FILE` into the
+`state_files` / `run_idea_env` fixtures): `_retry_delay` growth + cap,
+jitter band, backoff round-trip + corrupt-file recovery, `schedule_retry`
+requeue-then-give-up, `pop_ready_idea` skipping/expiry, and two `run_idea`
+end-to-end cases (error retried with backoff; gives up after max retries and
+clears state). One existing test (`test_run_idea_no_fallback_when_disabled`)
+now pins `RETRY_ON_ERROR=False` to keep asserting the raw `exit-1` status in
+isolation.
+
+### Verification note
+
+As with prior entries, Python execution required interactive approval that
+wasn't granted in this session, so `pytest` could not be auto-run here. The new
+helpers are pure/isolated and the one behavioral change (retrying `exit-N`) is
+gated behind `RETRY_ON_ERROR` and covered by the updated/added tests. Run
+`python3 -m pytest test_last_second.py -q` to confirm locally.
+
