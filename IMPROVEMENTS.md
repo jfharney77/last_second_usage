@@ -803,3 +803,62 @@ All other vars (`THRESHOLD_MINUTES`, `MAX_USAGE_PERCENT`, `TOKEN_LIMIT`,
 fallback / webhook / Discord vars) were already present and were verified
 against `last_second.py` `os.getenv` calls — defaults and descriptions match
 the source.
+
+## [UX] Pause/resume queue — timestamped, contextual feedback
+
+The `pause` and `resume` commands existed as minimal sentinels (create/delete a
+`.paused` file, print a one-liner). This enhancement makes them more informative:
+
+### What changed (`last_second.py`)
+
+- **`.paused` file** now stores JSON `{"paused_at": "<ISO UTC>", "reason": "<optional>"}` instead of the plain string `"paused"`. `is_paused()` still just checks `exists()` so the guard in `process_provider` / `plan_provider` is unchanged.
+
+- **`_pause_info() -> dict`** — reads and parses the JSON metadata; returns `{}` gracefully for any missing/malformed/legacy-plain-text file (backward-compatible with files written by earlier versions).
+
+- **`_pause_duration_str(iso) -> str`** — formats elapsed time since pause as `Ns`, `Nm`, or `N.Nh`.
+
+- **`cmd_pause()`** — enhanced:
+  - Accepts an optional reason from the CLI: `python3 last_second.py pause "maintenance window"` stores the reason in the JSON.
+  - Reports how many ideas are currently waiting: `Queue paused. (5 idea(s) waiting)  Run \`resume\` to continue.`
+  - Detects if already paused and resets the timestamp instead: `Queue already paused; pause timestamp reset. (5 idea(s) waiting)`.
+
+- **`cmd_resume()`** — enhanced:
+  - Shows how long the queue was paused: `Queue resumed. (was paused for 23m)`.
+  - Shows pending ideas: `3 idea(s) now pending.` or `Queue is empty — add ideas to ideas.txt.`.
+  - Gracefully handles "resume when not paused": `Queue was not paused.`
+
+- **`cmd_status()`** — Queue line extended when paused:
+  - `■ PAUSED for 23m  reason: maintenance window` — duration and reason (when set) shown inline.
+
+### Usage
+
+```bash
+# Pause with an optional reason
+python3 last_second.py pause
+# → Queue paused. (3 idea(s) waiting)  Run `resume` to continue.
+
+python3 last_second.py pause "waiting for credits to refill"
+# → Queue paused. (3 idea(s) waiting)  Run `resume` to continue.  Reason: waiting for credits to refill
+
+# Resume — shows how long it was paused
+python3 last_second.py resume
+# → Queue resumed. (was paused for 7m)  3 idea(s) now pending.
+
+# Status shows duration and reason
+python3 last_second.py status
+# →   Queue          : ■ PAUSED for 7m  reason: waiting for credits to refill
+```
+
+### Tests (`test_last_second.py`)
+
+Added 12 tests:
+- `test_is_paused_false_when_no_file` / `test_is_paused_true_when_file_exists`
+- `test_pause_info_empty_when_absent` / `test_pause_info_returns_dict`
+- `test_pause_info_tolerates_legacy_plain_text` — old plain-text `.paused` file → `{}`
+- `test_cmd_pause_writes_json_and_reports_count` — JSON written, count shown
+- `test_cmd_pause_with_reason` — reason stored + printed
+- `test_cmd_pause_already_paused_resets_timestamp` — "already paused" message, fresh timestamp
+- `test_cmd_resume_reports_duration_and_count` — duration + pending count in output
+- `test_cmd_resume_when_not_paused` — graceful "was not paused" message
+- `test_cmd_resume_tolerates_legacy_pause_file` — resumes cleanly from old format
+- `test_process_provider_skips_when_paused` — end-to-end: provider returns False, queue untouched

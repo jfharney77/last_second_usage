@@ -456,15 +456,58 @@ def is_paused() -> bool:
     return PAUSE_FILE.exists()
 
 
+def _pause_info() -> dict:
+    """Return the pause metadata dict, or {} when absent or not JSON (legacy plain-text file)."""
+    if not PAUSE_FILE.exists():
+        return {}
+    try:
+        data = json.loads(PAUSE_FILE.read_text())
+        return data if isinstance(data, dict) else {}
+    except (ValueError, OSError):
+        return {}
+
+
+def _pause_duration_str(paused_at_iso: str) -> str:
+    """Format a human-readable duration since the pause was set."""
+    try:
+        paused_at = dt.datetime.fromisoformat(paused_at_iso)
+        seconds = (dt.datetime.now(dt.timezone.utc) - paused_at).total_seconds()
+        if seconds < 120:
+            return f"{int(seconds)}s"
+        if seconds < 3600:
+            return f"{int(seconds / 60)}m"
+        return f"{seconds / 3600:.1f}h"
+    except (ValueError, TypeError):
+        return ""
+
+
 def cmd_pause() -> None:
-    PAUSE_FILE.write_text("paused")
-    print("Queue paused. `check` and `watch` will skip processing until `resume` is run.")
+    reason = " ".join(sys.argv[2:]).strip() if len(sys.argv) > 2 else ""
+    already = is_paused()
+    info: dict = {"paused_at": dt.datetime.now(dt.timezone.utc).isoformat()}
+    if reason:
+        info["reason"] = reason
+    PAUSE_FILE.write_text(json.dumps(info))
+    ideas = pending_ideas()
+    count_note = f" ({len(ideas)} idea(s) waiting)" if ideas else " (queue is currently empty)"
+    if already:
+        print(f"Queue already paused; pause timestamp reset.{count_note}")
+    else:
+        reason_note = f"  Reason: {reason}" if reason else ""
+        print(f"Queue paused.{count_note}  Run `resume` to continue.{reason_note}")
 
 
 def cmd_resume() -> None:
+    info = _pause_info()
     if PAUSE_FILE.exists():
         PAUSE_FILE.unlink()
-    print("Queue resumed.")
+        duration = _pause_duration_str(info.get("paused_at", ""))
+        dur_note = f" (was paused for {duration})" if duration else ""
+        ideas = pending_ideas()
+        count_note = f"  {len(ideas)} idea(s) now pending." if ideas else "  Queue is empty — add ideas to ideas.txt."
+        print(f"Queue resumed.{dur_note}{count_note}")
+    else:
+        print("Queue was not paused.")
 
 
 # ---------- Copilot usage window ----------
@@ -1520,7 +1563,15 @@ def cmd_status() -> None:
     if len(ideas) > 5:
         print("    " + _c(f"… and {len(ideas) - 5} more", "2"))
     paused = is_paused()
-    queue_state = _c("■ PAUSED", "33", "1") if paused else _c("▶ active", "32")
+    if paused:
+        info = _pause_info()
+        dur = _pause_duration_str(info.get("paused_at", ""))
+        dur_note = f" for {dur}" if dur else ""
+        reason = info.get("reason", "")
+        reason_note = f"  reason: {reason}" if reason else ""
+        queue_state = _c("■ PAUSED", "33", "1") + _c(f"{dur_note}{reason_note}", "33")
+    else:
+        queue_state = _c("▶ active", "32")
     print(f"  Queue          : {queue_state}")
 
 

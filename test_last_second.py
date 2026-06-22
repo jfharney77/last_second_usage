@@ -1187,4 +1187,116 @@ def test_cmd_presets_load_replace_flag(state_files, monkeypatch, capsys):
     ls.cmd_presets()
     out = capsys.readouterr().out
     assert "Replaced queue with 2 idea(s)" in out
+
+
+# ---------- pause / resume queue ----------
+
+def test_is_paused_false_when_no_file(state_files, monkeypatch, tmp_path):
+    monkeypatch.setattr(ls, "PAUSE_FILE", tmp_path / ".paused")
+    assert ls.is_paused() is False
+
+
+def test_is_paused_true_when_file_exists(state_files, monkeypatch, tmp_path):
+    monkeypatch.setattr(ls, "PAUSE_FILE", tmp_path / ".paused")
+    ls.PAUSE_FILE.write_text('{"paused_at":"2026-01-01T00:00:00+00:00"}')
+    assert ls.is_paused() is True
+
+
+def test_pause_info_empty_when_absent(monkeypatch, tmp_path):
+    monkeypatch.setattr(ls, "PAUSE_FILE", tmp_path / ".paused")
+    assert ls._pause_info() == {}
+
+
+def test_pause_info_returns_dict(monkeypatch, tmp_path):
+    monkeypatch.setattr(ls, "PAUSE_FILE", tmp_path / ".paused")
+    ls.PAUSE_FILE.write_text('{"paused_at":"2026-01-01T00:00:00+00:00","reason":"maintenance"}')
+    info = ls._pause_info()
+    assert info["reason"] == "maintenance"
+    assert "paused_at" in info
+
+
+def test_pause_info_tolerates_legacy_plain_text(monkeypatch, tmp_path):
+    monkeypatch.setattr(ls, "PAUSE_FILE", tmp_path / ".paused")
+    ls.PAUSE_FILE.write_text("paused")  # old format written by earlier version
+    assert ls._pause_info() == {}
+
+
+def test_cmd_pause_writes_json_and_reports_count(state_files, monkeypatch, tmp_path, capsys):
+    monkeypatch.setattr(ls, "PAUSE_FILE", tmp_path / ".paused")
+    monkeypatch.setattr(ls.sys, "argv", ["last_second.py", "pause"])
+    state_files["IDEAS_FILE"].write_text("Idea one\nIdea two\n")
+    ls.cmd_pause()
+    out = capsys.readouterr().out
+    assert "Queue paused" in out
+    assert "2 idea(s) waiting" in out
+    assert tmp_path.joinpath(".paused").exists()
+    data = json.loads(tmp_path.joinpath(".paused").read_text())
+    assert "paused_at" in data
+
+
+def test_cmd_pause_with_reason(state_files, monkeypatch, tmp_path, capsys):
+    monkeypatch.setattr(ls, "PAUSE_FILE", tmp_path / ".paused")
+    monkeypatch.setattr(ls.sys, "argv", ["last_second.py", "pause", "maintenance", "window"])
+    state_files["IDEAS_FILE"].write_text("Idea one\n")
+    ls.cmd_pause()
+    out = capsys.readouterr().out
+    assert "Reason: maintenance window" in out
+    data = json.loads(tmp_path.joinpath(".paused").read_text())
+    assert data["reason"] == "maintenance window"
+
+
+def test_cmd_pause_already_paused_resets_timestamp(state_files, monkeypatch, tmp_path, capsys):
+    monkeypatch.setattr(ls, "PAUSE_FILE", tmp_path / ".paused")
+    monkeypatch.setattr(ls.sys, "argv", ["last_second.py", "pause"])
+    ls.PAUSE_FILE.write_text('{"paused_at":"2020-01-01T00:00:00+00:00"}')
+    state_files["IDEAS_FILE"].write_text("Idea\n")
+    ls.cmd_pause()
+    out = capsys.readouterr().out
+    assert "already paused" in out
+    data = json.loads(tmp_path.joinpath(".paused").read_text())
+    # timestamp should be refreshed (not 2020)
+    assert "2020" not in data["paused_at"]
+
+
+def test_cmd_resume_reports_duration_and_count(state_files, monkeypatch, tmp_path, capsys):
+    monkeypatch.setattr(ls, "PAUSE_FILE", tmp_path / ".paused")
+    # Write a pause timestamp 5 minutes in the past
+    past = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(minutes=5)).isoformat()
+    ls.PAUSE_FILE.write_text(json.dumps({"paused_at": past}))
+    state_files["IDEAS_FILE"].write_text("Idea A\nIdea B\nIdea C\n")
+    ls.cmd_resume()
+    out = capsys.readouterr().out
+    assert "Queue resumed" in out
+    assert "was paused for" in out
+    assert "3 idea(s) now pending" in out
+    assert not tmp_path.joinpath(".paused").exists()
+
+
+def test_cmd_resume_when_not_paused(monkeypatch, tmp_path, capsys):
+    monkeypatch.setattr(ls, "PAUSE_FILE", tmp_path / ".paused")
+    ls.cmd_resume()
+    out = capsys.readouterr().out
+    assert "was not paused" in out
+
+
+def test_cmd_resume_tolerates_legacy_pause_file(state_files, monkeypatch, tmp_path, capsys):
+    monkeypatch.setattr(ls, "PAUSE_FILE", tmp_path / ".paused")
+    ls.PAUSE_FILE.write_text("paused")  # old plain-text format
+    state_files["IDEAS_FILE"].write_text("")
+    ls.cmd_resume()
+    out = capsys.readouterr().out
+    assert "Queue resumed" in out
+
+
+def test_process_provider_skips_when_paused(mock_ccusage, state_files, monkeypatch, tmp_path):
+    monkeypatch.setattr(ls, "PAUSE_FILE", tmp_path / ".paused")
+    ls.PAUSE_FILE.write_text('{"paused_at":"2026-01-01T00:00:00+00:00"}')
+    blocks = [_past_block(1000), _active_block(100, minutes_left=10)]
+    mock_ccusage(stdout=_blocks_payload(blocks))
+    monkeypatch.setattr(ls, "TOKEN_LIMIT", "auto")
+    state_files["IDEAS_FILE"].write_text("Some idea\n")
+    result = ls.process_provider(ls.CLAUDE_PROVIDER)
+    assert result is False
+    # Queue must be untouched
+    assert state_files["IDEAS_FILE"].read_text() == "Some idea\n"
     assert ls.pending_ideas() == ["A", "B"]
