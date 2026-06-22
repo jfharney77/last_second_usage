@@ -301,6 +301,52 @@ def get_analytics():
     }
 
 
+@app.get("/api/ranking")
+def get_ranking():
+    """Return pending ideas with per-idea impact, effort, and composite scores.
+
+    Scores mirror last_second.prioritize_ideas() exactly so the ranking panel
+    reflects what the auto-prioritize command would produce.
+    """
+    import last_second as ls
+    import re as _re
+
+    ideas = []
+    if IDEAS_FILE.exists():
+        ideas = [ln.strip() for ln in IDEAS_FILE.read_text().splitlines()
+                 if ln.strip() and not ln.strip().startswith("#")]
+
+    # Build the same "recent projects" set that prioritize_ideas uses.
+    recent: set[str] = set()
+    if DONE_FILE.exists():
+        done_lines = [ln.strip() for ln in DONE_FILE.read_text().splitlines() if ln.strip()]
+        for ln in done_lines[-20:]:
+            m = _re.search(r"For the (\S+) project", ln)
+            if m:
+                recent.add(m.group(1).lower())
+
+    def _score_parts(idea: str) -> dict:
+        text = idea.lower()
+        impact = sum(v for kw, v in ls.IMPACT_KEYWORDS.items() if kw in text)
+        effort = sum(v for kw, v in ls.EFFORT_KEYWORDS.items() if kw in text)
+        composite = impact * 2 - effort * 1.5
+        for proj in _re.findall(r"for the (\S+) project", text):
+            if proj in recent:
+                composite -= 1
+        tag_m = _re.search(r'\[([A-Za-z][A-Za-z /]+?)\]', idea)
+        proj_m = _re.search(r'[Ff]or the (\S+) project', idea)
+        return {
+            "idea": idea,
+            "impact": impact,
+            "effort": effort,
+            "composite": round(composite, 2),
+            "tag": tag_m.group(1).strip() if tag_m else "",
+            "project": proj_m.group(1) if proj_m else "",
+        }
+
+    return {"ideas": [_score_parts(i) for i in ideas]}
+
+
 @app.get("/api/log")
 def get_log(lines: int = 100):
     if not WATCH_LOG.exists():

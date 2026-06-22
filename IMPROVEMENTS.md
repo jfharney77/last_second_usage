@@ -601,3 +601,55 @@ curated demo set). A new `presets` command and a small `.run_presets.json` store
 > `py_compile` could not be run either. The feature is additive and gated behind
 > a new command, so the existing suite is unaffected. Run `python -m pytest -q`
 > to confirm.
+
+## [UX] Idea ranking panel — sortable queue view by impact, effort, and composite score
+
+Replaced the flat "Pending ideas" list in the webapp dashboard with a **sortable
+ranking table** that scores each queued idea across three dimensions and lets you
+re-sort the view with a single click.
+
+### What changed
+
+**`webapp/app.py`**
+
+- New `GET /api/ranking` endpoint that reads the pending queue (`ideas.txt`),
+  builds the same "recent projects" set as `prioritize_ideas()`, and returns each
+  idea with four computed fields:
+  - `impact` — sum of matched `IMPACT_KEYWORDS` weights (new-capability > integration/robustness/performance > ux/polish/docs)
+  - `effort` — sum of matched `EFFORT_KEYWORDS` weights (web-ui/dashboard > integration/new-capability > dev-ergo/polish/docs)
+  - `composite` — `impact × 2 − effort × 1.5` minus a 1-point recency penalty for projects processed in the last 20 done entries (mirrors `score_idea` exactly)
+  - `tag` and `project` parsed from the idea text for display
+- Reuses `last_second.IMPACT_KEYWORDS` / `EFFORT_KEYWORDS` constants directly so
+  the ranking and the `prioritize` CLI stay in sync with no duplication.
+
+**`webapp/static/index.html`**
+
+- "Pending ideas" panel replaced by **"Idea ranking — queue"** panel spanning the
+  full side area.
+- Four sort buttons: **Composite ↓** (default), **Impact ↓**, **Effort ↑
+  (easiest first)**, **Queue order** (file order, as-is).
+- Table columns: position `#`, idea (tag badge + project prefix + title),
+  Impact, Effort, Score. Score cells are color-coded: green (≥3), amber (≥1),
+  dim (0), red (<0).
+- Panel is scrollable up to 420px; updates every 30s alongside the run list.
+- `load()` no longer fetches `/api/pending` (the ranking endpoint covers the
+  same data with richer output).
+
+### Usage
+
+```bash
+python3 webapp/app.py   # http://localhost:8400
+# "Idea ranking — queue" panel shows all pending ideas with scores.
+# Click "Impact ↓" to lead with high-value ideas, or "Effort ↑" to find
+# quick wins. "Composite ↓" balances both (default; matches `prioritize` order).
+```
+
+### What remains
+
+- **Drag-to-reorder**: ideas can be re-sorted in the view but the file isn't
+  mutated; a drag-and-drop that writes back to `ideas.txt` via a new
+  `POST /api/reorder` endpoint is the natural next step (tracked as the
+  "Queue drag-and-drop" queued idea).
+- **Token-burn estimate**: the "token burn" sort option mentioned in the feature
+  description would require historical per-tag token data that isn't yet persisted
+  at run time. Effort is a reasonable proxy for now.

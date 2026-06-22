@@ -49,8 +49,32 @@
         font: 12.5px/1.45 ui-monospace, monospace; margin: 0; }
   .files li { padding: 3px 0; font: 12.5px ui-monospace, monospace; color: var(--dim); }
   .empty { padding: 24px; color: var(--dim); text-align: center; }
-  #side { grid-column: 1 / -1; display: grid; grid-template-columns: 1fr 2fr; gap: 16px; }
+  #side { grid-column: 1 / -1; display: grid; grid-template-columns: 1fr; gap: 16px; }
   #pending li { padding: 7px 14px; border-bottom: 1px solid var(--border); font-size: 13px; }
+  #ranking-panel { grid-column: 1 / -1; }
+  #ranking-controls { padding: 10px 14px; display: flex; gap: 8px; align-items: center;
+    border-bottom: 1px solid var(--border); flex-wrap: wrap; }
+  #ranking-controls label { font-size: 12px; color: var(--dim); }
+  .sort-btn { background: var(--bg); color: var(--dim); border: 1px solid var(--border);
+    border-radius: 5px; padding: 3px 10px; cursor: pointer; font-size: 12px; }
+  .sort-btn.active { color: var(--accent); border-color: var(--accent); }
+  #ranking-table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  #ranking-table th { padding: 6px 12px; text-align: left; font-size: 11px; text-transform: uppercase;
+    letter-spacing: .06em; color: var(--dim); border-bottom: 1px solid var(--border);
+    background: var(--panel); position: sticky; top: 0; }
+  #ranking-table td { padding: 8px 12px; border-bottom: 1px solid var(--border); vertical-align: top; }
+  #ranking-table tr:hover td { background: #1f2330; }
+  .rank-pos { color: var(--dim); font-size: 11px; width: 28px; text-align: right; }
+  .rank-idea { color: var(--text); }
+  .rank-tag { display: inline-block; padding: 1px 6px; border-radius: 8px; font-size: 11px;
+    background: #2a2e3b; color: var(--dim); margin-right: 4px; white-space: nowrap; }
+  .rank-proj { color: var(--dim); font-size: 11px; }
+  .rank-score { font-weight: 600; text-align: right; width: 52px; }
+  .rank-score.high { color: var(--ok); }
+  .rank-score.mid  { color: var(--accent); }
+  .rank-score.low  { color: var(--dim); }
+  .rank-score.neg  { color: var(--bad); }
+  #ranking-wrap { max-height: 420px; overflow-y: auto; }
   #quota { grid-column: 1 / -1; }
   #quota .body { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
                  gap: 14px; padding: 14px; }
@@ -135,9 +159,27 @@
     <div class="empty">Select a run</div>
   </div>
   <div id="side">
-    <div class="panel">
-      <h2>Pending ideas</h2>
-      <ul id="pending"></ul>
+    <div class="panel" id="ranking-panel">
+      <h2>Idea ranking — queue</h2>
+      <div id="ranking-controls">
+        <label>Sort by:</label>
+        <button class="sort-btn active" data-sort="composite">Composite ↓</button>
+        <button class="sort-btn" data-sort="impact">Impact ↓</button>
+        <button class="sort-btn" data-sort="effort-asc">Effort ↑ (easiest first)</button>
+        <button class="sort-btn" data-sort="queue">Queue order</button>
+      </div>
+      <div id="ranking-wrap">
+        <table id="ranking-table">
+          <thead><tr>
+            <th class="rank-pos">#</th>
+            <th>Idea</th>
+            <th style="text-align:right">Impact</th>
+            <th style="text-align:right">Effort</th>
+            <th style="text-align:right">Score</th>
+          </tr></thead>
+          <tbody id="ranking-body"></tbody>
+        </table>
+      </div>
     </div>
     <div class="panel">
       <h2>Watch log (tail)</h2>
@@ -342,16 +384,12 @@ async function loadQuota() {
 }
 
 async function load() {
-  const [runs, pending, log] = await Promise.all([
+  const [runs, log] = await Promise.all([
     fetch("/api/runs").then(r => r.json()),
-    fetch("/api/pending").then(r => r.json()),
     fetch("/api/log?lines=40").then(r => r.json()),
   ]);
   allRuns = runs.runs;
   renderRuns();
-  document.getElementById("pending").innerHTML =
-    pending.ideas.length ? pending.ideas.map(i => `<li>${esc(i)}</li>`).join("")
-                         : '<div class="empty">Queue is empty</div>';
   document.getElementById("log").textContent = log.lines.join("\n");
 }
 
@@ -360,7 +398,9 @@ document.getElementById("f-status").onchange = renderRuns;
 load();
 loadQuota();
 loadAnalytics();
+loadRanking();
 setInterval(load, 30000);
+setInterval(loadRanking, 30000);
 // Quota polls the live ccusage/Copilot sources, which is heavier, so refresh it
 // on a slower cadence than the filesystem-backed run list.
 setInterval(loadQuota, 120000);
@@ -511,6 +551,66 @@ async function loadAnalytics() {
       '<span style="color:var(--dim)">Analytics unavailable</span>';
   }
 }
+
+// ---- Idea ranking panel ----
+let rankingData = [];   // raw scored ideas from /api/ranking
+let rankSort = "composite";
+
+function scoreColorClass(v) {
+  if (v >= 3) return "high";
+  if (v >= 1) return "mid";
+  if (v < 0)  return "neg";
+  return "low";
+}
+
+function renderRanking() {
+  const body = document.getElementById("ranking-body");
+  if (!rankingData.length) {
+    body.innerHTML = `<tr><td colspan="5" style="padding:20px;text-align:center;color:var(--dim)">Queue is empty</td></tr>`;
+    return;
+  }
+  const sorted = [...rankingData];
+  if (rankSort === "composite") sorted.sort((a, b) => b.composite - a.composite);
+  else if (rankSort === "impact")    sorted.sort((a, b) => b.impact - a.impact);
+  else if (rankSort === "effort-asc") sorted.sort((a, b) => a.effort - b.effort);
+  // "queue" keeps original order (already the file order)
+
+  body.innerHTML = sorted.map((row, i) => {
+    const tag = row.tag ? `<span class="rank-tag">${esc(row.tag)}</span>` : "";
+    const proj = row.project ? `<span class="rank-proj">${esc(row.project)}</span>` : "";
+    const ideaText = row.idea
+      .replace(/^For the \S+ project:\s*/i, "")
+      .replace(/^\[[^\]]+\]\s*/, "");
+    const compClass = scoreColorClass(row.composite);
+    return `<tr>
+      <td class="rank-pos">${i + 1}</td>
+      <td class="rank-idea">${tag}${proj ? proj + " · " : ""}<span>${esc(ideaText)}</span></td>
+      <td class="rank-score ${scoreColorClass(row.impact)}">${row.impact}</td>
+      <td class="rank-score ${scoreColorClass(-row.effort)}">${row.effort}</td>
+      <td class="rank-score ${compClass}">${row.composite >= 0 ? "+" : ""}${row.composite}</td>
+    </tr>`;
+  }).join("");
+}
+
+async function loadRanking() {
+  try {
+    const d = await (await fetch("/api/ranking")).json();
+    rankingData = d.ideas || [];
+    renderRanking();
+  } catch (e) {
+    document.getElementById("ranking-body").innerHTML =
+      `<tr><td colspan="5" style="padding:16px;color:var(--dim)">Ranking unavailable</td></tr>`;
+  }
+}
+
+document.querySelectorAll(".sort-btn").forEach(btn => {
+  btn.onclick = () => {
+    rankSort = btn.dataset.sort;
+    document.querySelectorAll(".sort-btn").forEach(b => b.classList.remove("active"));
+    btn.classList.add("active");
+    renderRanking();
+  };
+});
 </script>
 </body>
 </html>
