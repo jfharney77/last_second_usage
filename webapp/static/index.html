@@ -64,6 +64,26 @@
   .gauge { height: 6px; border-radius: 4px; background: #262a36; overflow: hidden; margin-top: 8px; }
   .gauge > i { display: block; height: 100%; background: var(--accent); }
   @media (max-width: 1000px) { main, #side { grid-template-columns: 1fr; } }
+  #status-banner {
+    padding: 7px 24px; border-bottom: 1px solid var(--border);
+    display: flex; align-items: center; gap: 20px; flex-wrap: wrap;
+    background: var(--panel); font-size: 13px; min-height: 36px;
+    transition: background .4s;
+  }
+  #status-banner.armed { background: #0e2117; }
+  .sb-sep { width: 1px; height: 18px; background: var(--border); flex-shrink: 0; }
+  .sb-pill { display: flex; align-items: center; gap: 7px; }
+  .sb-label { font-weight: 600; }
+  .sb-label.claude { color: var(--claude); }
+  .sb-label.copilot { color: var(--copilot); }
+  .sb-stat { color: var(--dim); }
+  .sb-stat b { color: var(--text); }
+  .sb-state { padding: 1px 7px; border-radius: 10px; font-size: 11px; font-weight: 700; }
+  .sb-state.armed { background: #143a23; color: var(--ok); animation: pulse-armed 2s ease-in-out infinite; }
+  .sb-state.idle  { background: #262a36; color: var(--dim); }
+  .sb-state.none  { background: #262a36; color: var(--dim); opacity: .55; }
+  @keyframes pulse-armed { 0%,100% { opacity:1; } 50% { opacity:.6; } }
+  .sb-loading { color: var(--dim); font-size: 12px; }
 </style>
 </head>
 <body>
@@ -71,6 +91,7 @@
   <h1>last_second_usage</h1>
   <span>past idea runs — Claude &amp; Copilot</span>
 </header>
+<div id="status-banner"><span class="sb-loading">Loading status…</span></div>
 <main>
   <div class="panel" id="quota">
     <h2>Quota — live window status</h2>
@@ -199,6 +220,7 @@ function renderQuota(providers) {
   const body = document.getElementById("quota-body");
   if (!providers || !providers.length) {
     body.innerHTML = '<div class="empty">No providers</div>';
+    renderBanner([]);
     return;
   }
   body.innerHTML = providers.map(p => {
@@ -218,6 +240,43 @@ function renderQuota(providers) {
       ${rows}
     </div>`;
   }).join("");
+  renderBanner(providers);
+}
+
+function renderBanner(providers) {
+  const banner = document.getElementById("status-banner");
+  if (!providers || !providers.length) {
+    banner.innerHTML = '<span class="sb-loading">No providers configured</span>';
+    banner.classList.remove("armed");
+    return;
+  }
+  const anyArmed = providers.some(p => p.triggered);
+  banner.classList.toggle("armed", anyArmed);
+
+  const parts = providers.map((p, i) => {
+    const pct = p.percent;
+    let stateHtml, detailHtml;
+    if (!p.active) {
+      stateHtml = `<span class="sb-state none">no window</span>`;
+      detailHtml = `<span class="sb-stat">${esc(p.error || "—")}</span>`;
+    } else {
+      const armed = p.triggered;
+      stateHtml = `<span class="sb-state ${armed ? "armed" : "idle"}">${armed ? "ARMED" : "IDLE"}</span>`;
+      const minStr = p.minutes_left != null ? `<b>${fmtMinutes(p.minutes_left)}</b> left` : `<b>—</b>`;
+      const pctStr = pct != null ? ` · <b>${pct.toFixed(1)}%</b> used` : "";
+      detailHtml = `<span class="sb-stat">${minStr}${pctStr}</span>`;
+    }
+    const sep = i > 0 ? '<div class="sb-sep"></div>' : "";
+    return `${sep}<div class="sb-pill">
+      <span class="sb-label ${esc(p.name)}">${esc(p.name)}</span>
+      ${detailHtml}
+      ${stateHtml}
+    </div>`;
+  });
+
+  const ts = new Date().toLocaleTimeString([], {hour: "2-digit", minute: "2-digit"});
+  banner.innerHTML = parts.join("") +
+    `<div class="sb-sep"></div><span class="sb-stat" style="margin-left:auto">updated ${ts}</span>`;
 }
 
 async function loadQuota() {

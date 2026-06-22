@@ -82,3 +82,31 @@ python3 webapp/app.py              # dashboard at :8400 now has a live quota pan
 - The test suite is written but could not be executed in this environment
   (Python execution was blocked behind an approval gate). Run `python3 -m pytest`
   to validate.
+
+## Live dashboard status banner
+
+Added a persistent status banner between the page header and main content
+(`webapp/static/index.html`) that surfaces at-a-glance provider state without
+scrolling to the Quota panel.
+
+### What it shows
+
+- **Minutes left** in the current usage window (formatted as min / h / d)
+- **Usage %** consumed in that window
+- **Armed / Idle / No window** state badge per provider
+
+### Behaviour
+
+- Updates in sync with the existing 120-second quota poll (`loadQuota` /
+  `renderQuota`).
+- Calls the new `renderBanner(providers)` function on every quota refresh so the
+  panel and banner stay consistent with no extra API round-trips.
+- When **any provider is ARMED**, the banner background transitions to a subtle
+  green tint (`#status-banner.armed`) so the trigger state is visible peripherally.
+- The ARMED badge pulses (CSS `@keyframes pulse-armed`) to draw attention while
+  the condition holds.
+- A "updated HH:MM" timestamp at the right edge shows when the banner last
+  refreshed.
+- On load, shows "Loading status…" until the first quota fetch resolves.
+- No backend changes required; the banner reuses the existing `/api/quota`
+  endpoint.
