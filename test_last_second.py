@@ -1039,6 +1039,7 @@ def test_run_idea_caps_budget_and_strips_annotation(run_idea_env, monkeypatch):
 
 def test_run_idea_keeps_window_budget_when_idea_cap_is_higher(run_idea_env, monkeypatch):
     monkeypatch.setattr(ls, "DESKTOP_NOTIFY", False)
+    monkeypatch.setattr(ls, "VALIDATE_IDEAS", False)  # exercising budget logic, not validation
     seen = {}
     monkeypatch.setattr(ls.subprocess, "run",
                         lambda cmd, **kw: seen.update(timeout=kw.get("timeout"))
@@ -1052,6 +1053,7 @@ def test_run_idea_requeues_raw_line_preserving_cap(run_idea_env, monkeypatch):
     # still applies on the retry.
     monkeypatch.setattr(ls, "DESKTOP_NOTIFY", False)
     monkeypatch.setattr(ls, "MAX_IDEA_RETRIES", 2)
+    monkeypatch.setattr(ls, "VALIDATE_IDEAS", False)  # exercising requeue logic, not validation
 
     def fake_run(cmd, **kwargs):
         raise ls.subprocess.TimeoutExpired(cmd, kwargs.get("timeout"))
@@ -1575,7 +1577,7 @@ def test_process_provider_skips_when_paused(mock_ccusage, state_files, monkeypat
     assert result is False
     # Queue must be untouched
     assert state_files["IDEAS_FILE"].read_text() == "Some idea\n"
-    assert ls.pending_ideas() == ["A", "B"]
+    assert ls.pending_ideas() == ["Some idea"]
 
 
 # ---------- replay recording (_write_cast_file / _execute_run_recorded) ----------
