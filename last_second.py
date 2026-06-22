@@ -21,8 +21,11 @@ Commands:
                       framework; report errors/warnings, run nothing.
     check             Single check; processes ideas while conditions hold.
     watch             Loop forever, running a check every CHECK_INTERVAL seconds.
-    run-one [prov]    Process the next idea now, ignoring conditions (testing).
+    run-one [prov] [--dry-run]
+                      Process the next idea now, ignoring conditions (testing).
                       prov = claude (default) or copilot.
+                      --dry-run: print which idea would run and estimated token
+                                 cost without actually invoking the agent.
     prioritize        Re-order ideas.txt by estimated impact/effort.
     presets <sub>     Save/re-load favorite queue combinations (see below).
     generate          Generate ideas now if the queue is low (normally auto-runs during check).
@@ -2928,8 +2931,32 @@ def cmd_datadog_test() -> None:
         sys.exit(1)
 
 
-def cmd_run_one(provider_name: str = "claude") -> None:
+def _estimate_tokens(text: str) -> int:
+    """Rough input-token estimate: ~4 characters per token (English prose heuristic)."""
+    return max(1, len(text) // 4)
+
+
+def cmd_run_one(provider_name: str = "claude", dry_run: bool = False) -> None:
     provider = provider_by_name(provider_name)
+    if dry_run:
+        ideas = pending_ideas()
+        idea = ideas[0] if ideas else None
+        if idea is None:
+            print("No pending ideas in ideas.txt")
+            sys.exit(1)
+        clean_idea, idea_cap = parse_idea_runtime(idea)
+        prompt = IDEA_PROMPT.format(idea=clean_idea)
+        est_tokens = _estimate_tokens(prompt)
+        budget = min(IDEA_TIMEOUT, idea_cap) if idea_cap else IDEA_TIMEOUT
+        cap_note = f"  {_c(f'[idea cap: {idea_cap}s]', '36')}" if idea_cap else ""
+        print(_c("Dry-run: run-one (no idea will be executed)", "1"))
+        print()
+        print(f"  Provider      : {_c(provider.label, '36')} ({provider.name})")
+        print(f"  Idea          : {clean_idea}")
+        print(f"  Time budget   : {budget}s{cap_note}")
+        print(f"  Prompt length : {len(prompt):,} chars")
+        print(f"  Est. input    : ~{est_tokens:,} tokens (prompt only; ≈ 4 chars/token)")
+        return
     idea = pop_idea()
     if idea is None:
         print("No pending ideas in ideas.txt")
@@ -3101,7 +3128,10 @@ def main() -> None:
     elif cmd == "watch":
         cmd_watch()
     elif cmd == "run-one":
-        cmd_run_one(sys.argv[2] if len(sys.argv) > 2 else "claude")
+        _args = sys.argv[2:]
+        _dry = "--dry-run" in _args
+        _pos = [a for a in _args if not a.startswith("--")]
+        cmd_run_one(_pos[0] if _pos else "claude", dry_run=_dry)
     elif cmd == "pause":
         cmd_pause()
     elif cmd == "resume":

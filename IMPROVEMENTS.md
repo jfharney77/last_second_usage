@@ -1,5 +1,45 @@
 # Improvements
 
+## `--dry-run` flag for `run-one` [Dev ergo]
+
+Added a `--dry-run` flag to `run-one` for safe pre-flight checks before spending
+quota.
+
+### Usage
+
+```
+python last_second.py run-one [claude|copilot] --dry-run
+```
+
+Prints which idea is next in the queue, the effective time budget, the rendered
+prompt length, and an estimated input-token count — without popping the idea from
+the queue or invoking any agent.
+
+### What changed
+
+**`last_second.py`**
+
+- `_estimate_tokens(text)` — helper returning `max(1, len(text) // 4)` as a rough
+  English-prose token count (4 chars/token heuristic).
+- `cmd_run_one(provider_name, dry_run=False)` — new `dry_run` keyword. When set,
+  peeks at the first pending idea (no queue mutation), formats the full prompt,
+  computes the effective budget (respecting per-idea `[timeout=…]` caps), and
+  prints a pre-flight summary. The existing non-dry-run path is unchanged.
+- `main()` — parses `--dry-run` from positional args after `run-one` and passes
+  it through; provider name is still the first non-flag argument.
+- Docstring updated to document the new flag.
+
+**`test_last_second.py`**
+
+- `test_dry_run_prints_idea_and_token_estimate` — output sanity check.
+- `test_dry_run_does_not_pop_idea` — queue-immutability invariant.
+- `test_dry_run_empty_queue_exits` — graceful exit when nothing is pending.
+- `test_dry_run_shows_time_budget` — budget line reflects `IDEA_TIMEOUT`.
+- `test_dry_run_respects_idea_cap` — per-idea `[timeout=]` annotation is applied
+  to the budget and the raw annotation is preserved in the queue file.
+- `test_estimate_tokens_basic` / `test_estimate_tokens_minimum` — unit tests for
+  the helper.
+
 ## GitHub Copilot quota monitoring (unified, two-provider tool)
 
 Extended `last_second_usage` to monitor **GitHub Copilot** premium-request quota

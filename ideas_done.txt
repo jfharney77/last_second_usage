@@ -370,3 +370,7 @@
 2026-06-22 11:14 [ok] For the last_second_usage project: [Docs] Command cookbook — Add a compact examples section for common `run` and `check` workflows. -> masterloop (sonnet)
 2026-06-22 11:15 [ok] For the projects_landing project: [Polish] Dependency graph visualization — Show which projects import others. -> masterloop (sonnet)
 2026-06-22 11:16 [ok] For the stock-agents project: [Robustness] Missing-input guardrails — Add clearer error messaging when ticker symbols or provider config are missing before the pipeline starts. -> masterloop (opus)
+2026-06-22 11:16 [ok] For the last_second_usage project: [Polish] `ideas.txt` line count badge — In the status output, show how many actionable ideas remain in `ideas.txt` (excluding comments/blanks) so operators know at a glance how long the queue will run. -> masterloop (sonnet)
+2026-06-22 11:17 [ok] For the stock-agents project: [Dev ergo] `--help` usage examples — Flesh out the CLI help with concrete example invocations (provider, company) so first-time use needs no README trip. -> masterloop (sonnet)
+2026-06-22 11:18 [ok] For the sim_digrading project: [Integration] Scenario preset library — Save and reuse named failure scenarios so the same injection patterns can be replayed across tasks. -> masterloop (opus)
+2026-06-22 11:19 [ok] For the projects_landing project: [Polish] Project card animations — Smooth in/fade transitions on load. -> masterloop (sonnet)

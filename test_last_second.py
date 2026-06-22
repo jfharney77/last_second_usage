@@ -1838,3 +1838,55 @@ def test_cmd_bundle_all_and_missing(run_idea_env, monkeypatch, capsys):
     ls.cmd_bundle()
     out = capsys.readouterr().out
     assert "Bundled 1/1" in out  # only the un-bundled dir
+
+
+# ---------- run-one --dry-run ----------
+
+def test_dry_run_prints_idea_and_token_estimate(state_files, capsys):
+    state_files["IDEAS_FILE"].write_text("Do something cool\n")
+    ls.cmd_run_one("claude", dry_run=True)
+    out = capsys.readouterr().out
+    assert "Dry-run" in out
+    assert "Do something cool" in out
+    assert "Est. input" in out
+    assert "tokens" in out
+
+
+def test_dry_run_does_not_pop_idea(state_files, capsys):
+    state_files["IDEAS_FILE"].write_text("Do something cool\n")
+    ls.cmd_run_one("claude", dry_run=True)
+    assert state_files["IDEAS_FILE"].read_text() == "Do something cool\n"
+
+
+def test_dry_run_empty_queue_exits(state_files, capsys, monkeypatch):
+    state_files["IDEAS_FILE"].write_text("")
+    with pytest.raises(SystemExit):
+        ls.cmd_run_one("claude", dry_run=True)
+
+
+def test_dry_run_shows_time_budget(state_files, capsys, monkeypatch):
+    monkeypatch.setattr(ls, "IDEA_TIMEOUT", 540)
+    state_files["IDEAS_FILE"].write_text("Build a widget\n")
+    ls.cmd_run_one("claude", dry_run=True)
+    out = capsys.readouterr().out
+    assert "540s" in out
+
+
+def test_dry_run_respects_idea_cap(state_files, capsys, monkeypatch):
+    monkeypatch.setattr(ls, "IDEA_TIMEOUT", 540)
+    state_files["IDEAS_FILE"].write_text("Build a widget [timeout=60s]\n")
+    ls.cmd_run_one("claude", dry_run=True)
+    out = capsys.readouterr().out
+    # Effective budget is capped to 60s; raw idea cap note present.
+    assert "60s" in out
+    # Queue is unmodified (annotation still present in the file).
+    assert "[timeout=60s]" in state_files["IDEAS_FILE"].read_text()
+
+
+def test_estimate_tokens_basic():
+    text = "a" * 400
+    assert ls._estimate_tokens(text) == 100
+
+
+def test_estimate_tokens_minimum():
+    assert ls._estimate_tokens("") == 1
