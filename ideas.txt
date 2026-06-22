@@ -1,7 +1,6 @@
 # One idea per line. Lines starting with # are ignored.
 # The top idea is processed first and moved to ideas_done.txt when run.
 
-For the last_second_usage project: [UX] Live dashboard status banner — Show minutes-left, usage %, trigger armed state.
 For the last_second_usage project: [New capability] Dry-run planning preview — Preview which ideas would run without executing.
 For the last_second_usage project: [Performance] Cache `ccusage` history call — Cache TOKEN_LIMIT to avoid re-parsing 33 blocks.
 For the last_second_usage project: [Integration] Webhook/Slack notifier — POST JSON payload on run completion.

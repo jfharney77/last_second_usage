@@ -23,6 +23,7 @@ you haven't already used most of your allotment.
 cd last_second_usage
 
 python3 last_second.py status            # window status (all providers) + pending ideas
+python3 last_second.py plan              # dry-run: preview which ideas would run, run nothing
 python3 last_second.py check             # evaluate once; run ideas if triggered
 python3 last_second.py watch             # poll every 60s (leave running in a terminal)
 python3 last_second.py run-one           # force-run the next idea on Claude now (testing)

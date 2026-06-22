@@ -378,3 +378,79 @@ def test_refill_returns_none_when_all_excluded(state_files):
 
 def test_refill_no_suggestions_file(state_files):
     assert ls.refill_from_suggestions() is None
+
+
+# ---------- dry-run plan ----------
+#
+# plan_provider must mirror process_provider's gating but never mutate state or
+# execute an idea: the queue file is unchanged after a plan, regardless of
+# outcome.
+
+def _plan_claude(mock_ccusage, state_files, monkeypatch, blocks, ideas=None):
+    monkeypatch.setattr(ls, "TOKEN_LIMIT", "auto")
+    monkeypatch.setattr(ls, "THRESHOLD_MINUTES", 45.0)
+    monkeypatch.setattr(ls.CLAUDE_PROVIDER, "threshold_minutes", 45.0)
+    if ideas is not None:
+        state_files["IDEAS_FILE"].write_text("\n".join(ideas) + "\n")
+    mock_ccusage(stdout=_blocks_payload(blocks))
+    return ls.plan_provider(ls.CLAUDE_PROVIDER)
+
+
+def test_plan_no_window_blocked(mock_ccusage, state_files, monkeypatch):
+    plan = _plan_claude(mock_ccusage, state_files, monkeypatch,
+                        [_past_block(1000)])  # no active block
+    assert plan["blocked"] is True
+    assert plan["would_run"] == []
+    assert "no active" in plan["reason"]
+
+
+def test_plan_window_not_near_reset_blocked(mock_ccusage, state_files, monkeypatch):
+    blocks = [_past_block(1000), _active_block(100, minutes_left=120)]
+    plan = _plan_claude(mock_ccusage, state_files, monkeypatch, blocks,
+                        ideas=["idea one"])
+    assert plan["blocked"] is True
+    assert plan["would_run"] == []
+
+
+def test_plan_paused_blocked(mock_ccusage, state_files, monkeypatch, tmp_path):
+    monkeypatch.setattr(ls, "PAUSE_FILE", tmp_path / ".paused")
+    ls.PAUSE_FILE.write_text("paused")
+    blocks = [_past_block(1000), _active_block(100, minutes_left=10)]
+    plan = _plan_claude(mock_ccusage, state_files, monkeypatch, blocks,
+                        ideas=["idea one"])
+    assert plan["blocked"] is True
+    assert "paused" in plan["reason"]
+
+
+def test_plan_triggered_lists_ideas(mock_ccusage, state_files, monkeypatch):
+    # Near reset, low usage -> fires; both ideas fit in 30 min.
+    blocks = [_past_block(1000), _active_block(100, minutes_left=30)]
+    plan = _plan_claude(mock_ccusage, state_files, monkeypatch, blocks,
+                        ideas=["idea one", "idea two"])
+    assert plan["blocked"] is False
+    runs = [r["idea"] for r in plan["would_run"]]
+    assert runs == ["idea one", "idea two"]
+    assert all(r["budget_s"] > 0 for r in plan["would_run"])
+
+
+def test_plan_defers_when_window_too_short(mock_ccusage, state_files, monkeypatch):
+    # Very little time left: first idea consumes the remaining minute, the rest defer.
+    monkeypatch.setattr(ls, "IDEA_TIMEOUT", 540)
+    blocks = [_past_block(1000), _active_block(100, minutes_left=1)]
+    plan = _plan_claude(mock_ccusage, state_files, monkeypatch, blocks,
+                        ideas=["idea one", "idea two", "idea three"])
+    assert len(plan["would_run"]) == 1
+    assert plan["would_run"][0]["idea"] == "idea one"
+    assert [s["idea"] for s in plan["skipped"]] == ["idea two", "idea three"]
+
+
+def test_plan_does_not_mutate_queue(mock_ccusage, state_files, monkeypatch):
+    blocks = [_past_block(1000), _active_block(100, minutes_left=30)]
+    before = "idea one\nidea two\n"
+    state_files["IDEAS_FILE"].write_text(before)
+    mock_ccusage(stdout=_blocks_payload(blocks))
+    monkeypatch.setattr(ls, "TOKEN_LIMIT", "auto")
+    ls.plan_provider(ls.CLAUDE_PROVIDER)
+    # Queue, done log untouched by a dry run.
+    assert state_files["IDEAS_FILE"].read_text() == before
+    assert not state_files["DONE_FILE"].exists()

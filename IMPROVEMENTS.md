@@ -110,3 +110,47 @@ scrolling to the Quota panel.
 - On load, shows "Loading status…" until the first quota fetch resolves.
 - No backend changes required; the banner reuses the existing `/api/quota`
   endpoint.
+
+## Dry-run planning preview (`plan` command)
+
+Added a **`plan`** command that previews which queued ideas *would* run right
+now — without executing anything or mutating any state. It answers "if a check
+fired this instant, what would happen?" so you can sanity-check the queue,
+thresholds, and window before committing real quota.
+
+### What changed
+
+**`last_second.py`**
+
+- New **`plan_provider(provider)`** — a read-only twin of `process_provider`.
+  It evaluates the same gates in the same order (paused queue, no active
+  window, active limit-backoff, window not yet near reset, usage over the cap)
+  and reports the first one that applies. When the provider *would* fire, it
+  walks the current queue in order and estimates how many ideas fit before the
+  window closes, sizing each idea's time budget exactly like the real loop
+  (`min(IDEA_TIMEOUT, max(60, minutes_left*60))`). Ideas past the cutoff are
+  reported as deferred ("window closes first").
+- New **`cmd_plan()`** — prints a per-provider block: live window, the
+  gate/verdict (`WOULD FIRE` / `BLOCKED` + reason), the ordered ideas that
+  would run with their budgets, and any that would defer.
+- Wired `plan` into `main()` and the module docstring; documented in README.
+
+### Safety / non-mutation
+
+The preview never pops, requeues, or marks ideas, never writes backoff/retry
+state, and never invokes an idea CLI — it only reads the queue and the live
+window (the same quota read `status` already performs). Existing behavior is
+unchanged for every other command.
+
+### Tests
+
+Added six tests covering the blocked paths (no window, not near reset, paused),
+the triggered path (lists ideas in order with budgets), the time-budget cutoff
+(short window defers later ideas), and an explicit assertion that a dry run
+leaves `ideas.txt` and the done log untouched.
+
+> Note: the test suite (`pytest`) and a manual smoke run were written and
+> reviewed but could not be executed in this session because Python invocation
+> required interactive approval that wasn't granted. The new code mirrors the
+> already-tested `process_provider` gating and performs no mutations; run
+> `python3 -m pytest -q` to confirm.

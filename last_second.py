@@ -16,6 +16,7 @@ and one dashboard. See the Copilot env vars below.
 
 Commands:
     status            Window status for every provider + pending ideas.
+    plan              Dry-run: preview which ideas would run now, run nothing.
     check             Single check; processes ideas while conditions hold.
     watch             Loop forever, running a check every CHECK_INTERVAL seconds.
     run-one [prov]    Process the next idea now, ignoring conditions (testing).
@@ -940,6 +941,99 @@ def process_provider(provider: Provider) -> bool:
     return did_work
 
 
+def plan_provider(provider: Provider) -> dict:
+    """Dry-run a single provider: decide what `process_provider` WOULD do now,
+    without running any idea or mutating any state (queue, retries, backoff,
+    done log, token cache writes aside).
+
+    Returns a dict describing the live window, the gate that applies, and — when
+    the provider would fire — the ordered slice of the current queue that would
+    actually run before the window closes or the queue empties. Idea durations
+    are estimated exactly the way the real loop sizes each run's budget, so the
+    cutoff matches what a real check would do given uninterrupted runs.
+    """
+    plan = {"provider": provider.name, "label": provider.label,
+            "would_run": [], "skipped": [], "reason": None, "blocked": False}
+
+    if is_paused():
+        plan["reason"] = "queue paused"
+        plan["blocked"] = True
+        return plan
+
+    minutes_left, percent, active = provider.get_window()
+    plan["minutes_left"] = minutes_left
+    plan["percent"] = percent
+    if active is None:
+        plan["reason"] = "no active usage window"
+        plan["blocked"] = True
+        return plan
+
+    backoff = get_backoff(provider.backoff_file)
+    now = dt.datetime.now(dt.timezone.utc)
+    if backoff is not None and now < backoff:
+        plan["reason"] = (f"limit backoff active until {backoff.astimezone():%H:%M} "
+                          f"(~{(backoff - now).total_seconds() / 60:.0f} min)")
+        plan["blocked"] = True
+        return plan
+
+    if minutes_left > provider.threshold_minutes:
+        plan["reason"] = (f"window not near reset: {minutes_left:.0f} min left "
+                          f"> {provider.threshold_minutes:g} min trigger")
+        plan["blocked"] = True
+        return plan
+
+    if percent is not None and percent >= provider.max_usage_percent:
+        plan["reason"] = (f"usage {percent:.1f}% >= {provider.max_usage_percent:g}% cap")
+        plan["blocked"] = True
+        return plan
+
+    # Triggered. Walk the queue the way process_provider would, estimating how
+    # many ideas fit before the window closes. Time-budget sizing mirrors the
+    # real loop: budget = min(IDEA_TIMEOUT, max(60, minutes_left*60)).
+    plan["reason"] = "triggered: would process the queue"
+    sim_minutes = minutes_left
+    ideas = pending_ideas()
+    if not ideas:
+        plan["reason"] = "triggered, but the idea queue is empty"
+    for idea in ideas:
+        if sim_minutes <= 0:
+            plan["skipped"].append({"idea": idea, "why": "window would close first"})
+            continue
+        budget_s = min(IDEA_TIMEOUT, max(60, int(sim_minutes * 60)))
+        plan["would_run"].append({"idea": idea, "budget_s": budget_s})
+        sim_minutes -= budget_s / 60
+    return plan
+
+
+def cmd_plan() -> None:
+    """Dry-run preview: show which ideas would run now, without executing any."""
+    print(_c("Dry-run plan (no ideas will be executed)", "1"))
+    print()
+    any_would_run = False
+    for provider in providers():
+        plan = plan_provider(provider)
+        print(_c(f"{plan['label']} ({plan['provider']})", "1"))
+        ml = plan.get("minutes_left")
+        pct = plan.get("percent")
+        if ml is not None:
+            pct_str = "unknown" if pct is None else f"{pct:.1f}%"
+            print(f"  Window        : {ml:.1f} min left, {pct_str} used")
+        state = _c("BLOCKED", "33") if plan["blocked"] else _c("WOULD FIRE", "32", "1")
+        print(f"  Status        : {state} — {plan['reason']}")
+        if plan["would_run"]:
+            any_would_run = True
+            print(f"  Would run     : {len(plan['would_run'])} idea(s)")
+            for i, item in enumerate(plan["would_run"], 1):
+                print(f"    {i}. ({item['budget_s']}s budget) {item['idea']}")
+        if plan["skipped"]:
+            print(f"  Would defer   : {len(plan['skipped'])} idea(s) (window closes first)")
+            for item in plan["skipped"]:
+                print(f"    - {item['idea']}")
+        print()
+    if not any_would_run:
+        print("No ideas would run right now.")
+
+
 def cmd_check() -> bool:
     """One trigger evaluation across every enabled provider."""
     did_work = False
@@ -987,6 +1081,8 @@ def main() -> None:
         cmd_prioritize()
     elif cmd == "generate":
         cmd_generate()
+    elif cmd == "plan":
+        cmd_plan()
     else:
         print(__doc__)
         sys.exit(2)
