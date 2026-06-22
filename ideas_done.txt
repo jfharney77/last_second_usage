@@ -310,3 +310,4 @@
 2026-06-22 09:20 [ok] For the last_second_usage project: [New capability] Dry-run planning preview — Preview which ideas would run without executing. -> masterloop (opus)
 2026-06-22 09:23 [ok] For the last_second_usage project: [Performance] Cache `ccusage` history call — Cache TOKEN_LIMIT to avoid re-parsing 33 blocks. -> masterloop (opus)
 2026-06-22 09:27 [ok] For the last_second_usage project: [Integration] Webhook/Slack notifier — POST JSON payload on run completion. -> masterloop (opus)
+2026-06-22 09:33 [ok] For the last_second_usage project: [Polish] Historical run analytics — Token usage efficiency and success rate charts. -> masterloop (sonnet)

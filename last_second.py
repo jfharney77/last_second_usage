@@ -174,11 +174,32 @@ def _pct_color(percent: float) -> str:
     return _c(f"{percent:5.1f}%", code)
 
 
-def _bar(value: float, limit: float, width: int = 12) -> str:
-    """Tiny ASCII gauge of value against limit (clamped)."""
+def _min_color(minutes: float, threshold: float) -> str:
+    """Color minutes-left value: red in trigger zone, amber approaching, green safe."""
+    if minutes <= threshold:
+        code = "31"        # red — in the trigger window (fires now)
+    elif minutes <= threshold * 2:
+        code = "33"        # amber — approaching trigger
+    else:
+        code = "32"        # green — plenty of time
+    return _c(f"{minutes:8.1f}", code)
+
+
+def _bar(value: float, limit: float, width: int = 12, fill_code: str = "") -> str:
+    """Tiny ASCII gauge of value against limit (clamped), with optional ANSI fill color."""
     frac = 0.0 if limit <= 0 else max(0.0, min(1.0, value / limit))
     filled = int(round(frac * width))
-    return "[" + "#" * filled + "-" * (width - filled) + "]"
+    fill = _c("#" * filled, fill_code) if (fill_code and filled) else "#" * filled
+    return "[" + fill + "-" * (width - filled) + "]"
+
+
+def _minutes_bar_code(minutes: float, threshold: float) -> str:
+    """ANSI code for the minutes bar fill: green (plenty), amber (near), red (triggered)."""
+    if minutes <= threshold:
+        return "31"
+    if minutes <= threshold * 2:
+        return "33"
+    return "32"
 
 
 # ---------- usage window ----------
@@ -950,41 +971,68 @@ def run_idea(provider: Provider, idea: str, time_budget_s: int) -> str:
 def _status_for(provider: Provider) -> None:
     """Print one provider's window block for `cmd_status`."""
     minutes_left, percent, active = provider.get_window()
-    print(_c(f"{provider.label} ({provider.name})", "1"))
+    print(_c(f"  {provider.label} ({provider.name})", "1", "4"))
     if active is None:
-        print("  No active usage window.")
+        print("    " + _c("No active usage window.", "2"))
         return
-    print(f"  Resets in     : {minutes_left:8.1f} min  "
-          f"{_bar(minutes_left, provider.threshold_minutes)}")
+
+    thr = provider.threshold_minutes
+    min_code = _minutes_bar_code(minutes_left, thr)
+    min_bar = _bar(minutes_left, thr * 4, fill_code=min_code)  # 4× threshold = "full" bar
+    print(f"    Resets in     : {_min_color(minutes_left, thr)} min  {min_bar}"
+          f"  (trigger ≤ {_c(f'{thr:g}', '33')} min)")
+
     if provider.name == "claude":
-        print(f"  Tokens used   : {active['totalTokens']:,}")
+        tokens = active.get("totalTokens")
+        if isinstance(tokens, (int, float)):
+            print(f"    Tokens used   : {_c(f'{int(tokens):,}', '1')}")
     else:
         used = active.get("used")
-        limit = next((active[k] for k in ("limit", "quota", "entitlement", "included")
-                      if isinstance(active.get(k), (int, float))), None)
-        if isinstance(used, (int, float)) and limit:
-            print(f"  Requests used : {used:,} / {limit:,}")
+        quota_limit = next((active[k] for k in ("limit", "quota", "entitlement", "included")
+                            if isinstance(active.get(k), (int, float))), None)
+        if isinstance(used, (int, float)) and quota_limit:
+            req_pct = used / quota_limit * 100
+            req_bar = _bar(used, quota_limit, fill_code=("31" if req_pct >= 85 else ("33" if req_pct >= 60 else "32")))
+            print(f"    Requests used : {_c(f'{int(used):,}', '1')} / {int(quota_limit):,}  {req_bar}")
+
     if percent is None:
-        print("  Usage estimate: unknown (allotment not sized; usage cap disabled)")
-        triggered = minutes_left <= provider.threshold_minutes
+        print(f"    Usage         : {_c('unknown', '2')} (allotment not sized; cap disabled)")
+        triggered = minutes_left <= thr
     else:
-        print(f"  Usage estimate: {_pct_color(percent)} of allotment")
-        triggered = (minutes_left <= provider.threshold_minutes
-                     and percent < provider.max_usage_percent)
-    state = _c("ACTIVE", "32", "1") if triggered else _c("idle", "2")
-    print(f"  Trigger       : {state} (fires at <= {provider.threshold_minutes:g} min "
-          f"left and < {provider.max_usage_percent:g}% used)")
+        usage_bar = _bar(percent, 100, fill_code=("31" if percent >= 85 else ("33" if percent >= 60 else "32")))
+        print(f"    Usage         : {_pct_color(percent)} of allotment  {usage_bar}"
+              f"  (cap < {_c(f'{provider.max_usage_percent:g}%', '33')})")
+        triggered = minutes_left <= thr and percent < provider.max_usage_percent
+
+    if triggered:
+        state = _c("● ACTIVE", "32", "1")
+        state_note = _c("firing now", "32")
+    else:
+        state = _c("○ idle", "2")
+        if minutes_left > thr:
+            eta_min = minutes_left - thr
+            state_note = _c(f"fires in ~{eta_min:.0f} min", "2")
+        else:
+            state_note = _c("usage cap reached", "33")
+    print(f"    Trigger       : {state}  {state_note}")
 
 
 def cmd_status() -> None:
+    print(_c("last_second_usage — quota monitor", "1"))
+    print(_c("─" * 44, "2"))
     for provider in providers():
         _status_for(provider)
         print()
     ideas = pending_ideas()
-    print(f"Pending ideas    : {len(ideas)} (shared queue)")
+    idea_count_str = _c(str(len(ideas)), "32" if ideas else "33")
+    print(f"  Pending ideas  : {idea_count_str} queued")
     for idea in ideas[:5]:
-        print(f"  - {idea}")
-    print(f"Queue state      : {_c('PAUSED', '33', '1') if is_paused() else _c('active', '2')}")
+        print("    " + _c("·", "2") + " " + idea)
+    if len(ideas) > 5:
+        print("    " + _c(f"… and {len(ideas) - 5} more", "2"))
+    paused = is_paused()
+    queue_state = _c("■ PAUSED", "33", "1") if paused else _c("▶ active", "32")
+    print(f"  Queue          : {queue_state}")
 
 
 def process_provider(provider: Provider) -> bool:

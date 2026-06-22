@@ -304,3 +304,44 @@ python3 last_second.py stats
 python3 webapp/app.py
 # Open http://localhost:8400 — scroll to "Historical analytics"
 ```
+
+## [Polish] Colorized `status` output — ANSI colors for trigger state and usage bands
+
+Enriched the `status` command with per-field ANSI coloring so a scan of
+the terminal immediately reveals what state each provider is in.
+
+### What changed (`last_second.py`)
+
+**New color helpers**
+
+- `_min_color(minutes, threshold)` — colorizes the minutes-left value: **red**
+  when inside the trigger window (≤ threshold), **amber** approaching (≤ 2×
+  threshold), **green** when safe.
+- `_minutes_bar_code(minutes, threshold)` — returns the matching ANSI code
+  for the time bar fill, matching the same three bands.
+- `_bar` gained an optional `fill_code` parameter — when provided, the
+  filled `#` characters are wrapped in that ANSI code, leaving the unfilled
+  `-` characters plain. Callers that pass no `fill_code` get the original
+  plain-text bar, so existing call sites are unaffected.
+
+**`_status_for` (one provider block)**
+
+- Provider header rendered bold + underlined for visual separation.
+- "Resets in" value colorized via `_min_color`; bar fill colorized via
+  `_minutes_bar_code`. The trigger threshold is shown in amber alongside the bar.
+- Tokens / requests line bolded for scannability.
+- Usage-percent bar: fill color is green/amber/red matching `_pct_color`
+  breakpoints (< 60% / 60–85% / > 85%). Usage cap shown in amber next to bar.
+- Trigger state: `● ACTIVE  firing now` (green bold) vs `○ idle  fires in ~N min`
+  (dim) or `○ idle  usage cap reached` (amber).
+
+**`cmd_status`**
+
+- Added a short bold header `last_second_usage — quota monitor` with a dim
+  horizontal rule above the provider blocks.
+- Ideas count: green when there are queued ideas, amber when the queue is empty.
+- Shows first 5 ideas with a dim bullet; remaining count displayed in dim text.
+- Queue state: `▶ active` (green) / `■ PAUSED` (amber bold).
+
+All coloring is auto-suppressed when stdout is not a TTY or `NO_COLOR` is set,
+preserving the existing plain-text behavior for piped/cron use.
