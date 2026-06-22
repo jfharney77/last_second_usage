@@ -1306,3 +1306,95 @@ BUNDLE_INCLUDE_CAST=0 python3 last_second.py check     # omit replay.cast
 - The failed *primary* run dir in a fallback-success case is left un-bundled
   (only the completing fallback dir is bundled); `bundle --all` can sweep it up
   if those failure artifacts are wanted.
+
+
+## [Performance] Idea-level timeouts — Per-idea max runtime so one slow job can't block the queue
+
+### Problem
+
+Every run was bounded by a single global `IDEA_TIMEOUT` (default 540s), capped
+further only by the time left in the quota window. One idea that legitimately
+needs a long leash forced *that* ceiling on the whole queue, and there was no way
+to say "this particular idea should be cut off after 90s" — a slow/hung job sat
+on the window other queued ideas were waiting for.
+
+### What was built
+
+An idea can now declare its own maximum runtime inline, as a trailing
+annotation, and the runner caps that idea's budget at `min(window_budget,
+idea_cap)`. The annotation is *metadata*: it is stripped before the text reaches
+the provider, the run-dir slug, the done log, and notifications — but the raw
+queue line stays the retry identity, so a requeued idea keeps its cap.
+
+Syntax (case-insensitive, accepts `timeout` / `max` / `maxtime`):
+
+```
+Refactor the slow parser path  [timeout=90]     # 90 seconds
+Sweep the test suite           [timeout=5m]      # 5 minutes
+Big migration dry-run          [timeout=1h]      # 1 hour
+```
+
+Bare numbers are seconds; an `s` / `m` / `h` suffix scales them. A non-positive
+or malformed value (`[timeout=0]`, `[timeout=5x]`) yields *no* cap and is still
+stripped from the prompt; `cmd_validate` flags a malformed annotation as a
+non-blocking warning so it doesn't silently vanish.
+
+### Implementation (`last_second.py`)
+
+- **`parse_idea_runtime(idea) -> (clean_idea, cap_seconds | None)`** — new helper
+  near the queue code. One regex (`_IDEA_TIMEOUT_RE`) extracts the annotation;
+  the unit table `_IDEA_TIMEOUT_UNITS` scales `s`/`m`/`h`. Returns the tidied
+  idea text plus the parsed positive cap (or `None`).
+- **`run_idea`** — parses the cap up front, computes `effective_budget =
+  min(time_budget_s, cap)`, runs the provider with the *clean* idea and the
+  capped budget, and logs `"...budget Ns, capped at Ns by idea..."`. Identity
+  operations (`requeue_idea`, `schedule_retry`, `clear_retry`) still use the raw
+  line; user-facing ones (`mark_done`, `bundle_run_artifacts`,
+  `notify_run_complete`, desktop notify, run-dir slug) use the clean text. The
+  fallback-provider path inherits the same clean text and capped budget.
+- **`validate_idea`** — now strips the annotation before running the content
+  validators (so a cap can't trip `min_length`/etc.) and adds a `timeout`
+  warning rule (`_v_timeout_annotation`) for a malformed annotation.
+- **`plan_provider` / `cmd_plan`** — the dry-run simulation now applies each
+  idea's cap to its displayed budget and charges a parallel batch the *slowest*
+  member's effective budget, so `plan` reflects what a real run would do.
+- **`cmd_validate`** — prints a cyan `[max Ns]` note beside any idea that carries
+  a cap.
+- Header docstring updated to document the annotation under `IDEA_TIMEOUT`.
+
+### Tests (`test_last_second.py`)
+
+- `test_parse_idea_runtime` — parametrized over bare/`s`/`m`/`h`, uppercase, the
+  `maxtime` spelling, mid-line annotations (whitespace tidied), malformed values
+  (left intact, no cap), and `[timeout=0]` (no cap).
+- `test_run_idea_caps_budget_and_strips_annotation` — a `[timeout=60]` idea with
+  a 600s window passes `timeout=60` to the subprocess and the annotation never
+  appears in the rendered prompt.
+- `test_run_idea_keeps_window_budget_when_idea_cap_is_higher` — the window stays
+  the tighter bound when the idea asks for more.
+- `test_run_idea_requeues_raw_line_preserving_cap` — a timed-out idea is requeued
+  with its annotation intact.
+- `test_validate_idea_warns_on_malformed_timeout` /
+  `test_validate_idea_accepts_well_formed_timeout`.
+
+### Usage
+
+```bash
+# Cap a single idea at 90 seconds, regardless of the global IDEA_TIMEOUT:
+echo "Optimize the slow report query  [timeout=90s]" >> ideas.txt
+
+# Preview how caps change the plan (no runs):
+python3 last_second.py plan
+python3 last_second.py validate    # shows "[max 90s]" next to capped ideas
+```
+
+### What remains
+
+- **Note**: the automated test suite was not executed in this environment
+  (Python execution required interactive approval that wasn't available); the new
+  tests were written to match existing fixtures/conventions and the change was
+  verified by reading. Run `python3 -m pytest -q` to confirm.
+- The annotation is the only way to set a per-idea cap; a column in the web
+  queue UI (alongside the drag-and-drop reorder) could make it discoverable.
+- Caps are absolute seconds, not a fraction of the remaining window; a
+  `[timeout=50%]`-style relative cap could be a future addition.

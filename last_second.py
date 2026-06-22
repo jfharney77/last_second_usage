@@ -62,7 +62,11 @@ Trigger conditions (env-overridable):
     TOKEN_LIMIT        default auto - block token allotment; "auto" uses the
                                       largest completed historical block
     IDEA_TIMEOUT       default 540  - max seconds per idea run (also capped
-                                      by the time remaining in the block)
+                                      by the time remaining in the block). An
+                                      individual idea may lower this with a
+                                      trailing [timeout=SECONDS] annotation
+                                      (e.g. "...  [timeout=90s]" / "5m" / "1h")
+                                      so one slow job can't block the queue.
     MAX_PARALLEL_IDEAS default 1    - run up to this many independent ideas
                                       concurrently per check (1 = sequential)
     CHECK_INTERVAL     default 60   - watch-mode polling interval (seconds)
@@ -888,6 +892,39 @@ def requeue_idea_bottom(idea: str) -> None:
         IDEAS_FILE.write_text(existing + idea + "\n")
 
 
+# ---------- per-idea max runtime ----------
+
+# An idea may cap its own run with a trailing [timeout=SECONDS] annotation so one
+# slow job can't hog the window the rest of the queue is waiting on. The value is
+# a positive integer with an optional s/m/h suffix (bare = seconds). The token is
+# metadata: it is stripped before the text is sent to the provider, used for the
+# run-dir slug, or shown in notifications, but the *raw* line stays the queue
+# identity (so a retry requeue keeps the cap). `timeout`, `max`, and `maxtime`
+# are accepted spellings.
+_IDEA_TIMEOUT_RE = re.compile(
+    r"\[\s*(?:timeout|max(?:time)?)\s*=\s*(\d+)\s*([smh]?)\s*\]", re.IGNORECASE)
+_IDEA_TIMEOUT_UNITS = {"": 1, "s": 1, "m": 60, "h": 3600}
+
+
+def parse_idea_runtime(idea: str) -> "tuple[str, int | None]":
+    """Split a per-idea max-runtime annotation off an idea line.
+
+    Returns (clean_idea, cap_seconds) where clean_idea is the text with the
+    annotation removed (and surrounding whitespace tidied) and cap_seconds is the
+    parsed positive cap, or None when no usable annotation is present. A malformed
+    or non-positive value yields no cap (and is flagged separately by the
+    `timeout` input validator) — the bad token is still stripped so it never
+    reaches the model.
+    """
+    m = _IDEA_TIMEOUT_RE.search(idea)
+    if not m:
+        return idea, None
+    seconds = int(m.group(1)) * _IDEA_TIMEOUT_UNITS[m.group(2).lower()]
+    clean = (idea[:m.start()] + idea[m.end():])
+    clean = re.sub(r"\s{2,}", " ", clean).strip()
+    return clean, (seconds if seconds > 0 else None)
+
+
 def _load_retries() -> dict:
     if not RETRIES_FILE.exists():
         return {}
@@ -1104,6 +1141,17 @@ def _v_todo_marker(idea: str) -> "str | None":
     return f"mentions a '{m.group(1)}' marker" if m else None
 
 
+def _v_timeout_annotation(idea: str) -> "str | None":
+    # The per-idea max-runtime annotation must parse to a positive duration. A
+    # token that looks like one but doesn't (e.g. [timeout=5x], [timeout=]) would
+    # be silently stripped and ignored, so warn rather than let the cap vanish.
+    loose = re.search(r"\[\s*(?:timeout|max(?:time)?)\s*=([^\]]*)\]", idea, re.IGNORECASE)
+    if loose and not _IDEA_TIMEOUT_RE.search(idea):
+        return (f"malformed timeout annotation '{loose.group(0).strip()}'; "
+                f"expected [timeout=SECONDS] (bare seconds or a 30s/5m/1h suffix)")
+    return None
+
+
 # (name, severity, fn). Order here is the order issues are reported.
 _IDEA_VALIDATORS = [
     ("nonempty", "error", _v_nonempty),
@@ -1113,6 +1161,7 @@ _IDEA_VALIDATORS = [
     ("has_letters", "error", _v_has_letters),
     ("placeholder", "error", _v_placeholder),
     ("todo_marker", "warning", _v_todo_marker),
+    ("timeout", "warning", _v_timeout_annotation),
 ]
 
 
@@ -1122,9 +1171,13 @@ def validate_idea(idea: str) -> ValidationResult:
     warning so a bug in a check can never wedge the queue."""
     errors: list[str] = []
     warnings: list[str] = []
+    # Content checks run against the text the model will actually see (annotation
+    # stripped); the `timeout` check inspects the raw line to catch a malformed
+    # annotation before it's discarded.
+    clean, _ = parse_idea_runtime(idea)
     for name, severity, fn in _IDEA_VALIDATORS:
         try:
-            msg = fn(idea)
+            msg = fn(idea if name == "timeout" else clean)
         except Exception as e:  # a broken check must not block real ideas
             warnings.append(f"{name}: validator crashed ({e})")
             continue
@@ -2031,10 +2084,21 @@ def run_idea(provider: Provider, idea: str, time_budget_s: int, _is_fallback: bo
             notify_desktop("last_second_usage: idea invalid", idea[:120])
             return "invalid"
 
-    run_dir = _make_run_dir(idea)
-    log(f"[{provider.name}] Running idea in {run_dir.name} (budget {time_budget_s}s): {idea}")
-    notify_desktop("last_second_usage: running idea", idea[:120])
-    status, combined = _execute_run(provider, idea, run_dir, time_budget_s)
+    # Per-idea max runtime: an idea may cap its own run below the window budget
+    # via a trailing [timeout=SECONDS] annotation so one slow job doesn't block
+    # the rest of the queue. The annotation is metadata — strip it from the text
+    # handed to the provider, the run-dir slug, and notifications, but keep the
+    # raw line as the queue/retry identity.
+    clean_idea, idea_cap = parse_idea_runtime(idea)
+    effective_budget = min(time_budget_s, idea_cap) if idea_cap else time_budget_s
+
+    run_dir = _make_run_dir(clean_idea)
+    cap_note = (f", capped at {idea_cap}s by idea"
+                if idea_cap is not None and idea_cap < time_budget_s else "")
+    log(f"[{provider.name}] Running idea in {run_dir.name} "
+        f"(budget {effective_budget}s{cap_note}): {clean_idea}")
+    notify_desktop("last_second_usage: running idea", clean_idea[:120])
+    status, combined = _execute_run(provider, clean_idea, run_dir, effective_budget)
 
     # Multi-provider fallback: a rate-limit or server (5xx) failure on the primary
     # is transient and not the idea's fault. Retry once on the configured fallback
@@ -2044,15 +2108,15 @@ def run_idea(provider: Provider, idea: str, time_budget_s: int, _is_fallback: bo
         fb = fallback_provider(provider)
         if fb is not None:
             log(f"[{provider.name}] Run failed ({status}); retrying idea on fallback '{fb.name}'.")
-            fb_dir = _make_run_dir(idea)
-            fb_status, _ = _execute_run(fb, idea, fb_dir, time_budget_s)
+            fb_dir = _make_run_dir(clean_idea)
+            fb_status, _ = _execute_run(fb, clean_idea, fb_dir, effective_budget)
             if fb_status == "ok":
                 clear_retry(idea)
-                mark_done(idea, "ok", fb_dir)
-                bundle_run_artifacts(fb_dir, idea, fb, "ok")
-                notify_run_complete(fb.name, idea, "ok", fb_dir)
+                mark_done(clean_idea, "ok", fb_dir)
+                bundle_run_artifacts(fb_dir, clean_idea, fb, "ok")
+                notify_run_complete(fb.name, clean_idea, "ok", fb_dir)
                 dd_emit_run(fb.name, "ok")
-                notify_desktop("last_second_usage: idea ok (via fallback)", idea[:120])
+                notify_desktop("last_second_usage: idea ok (via fallback)", clean_idea[:120])
                 log(f"[{fb.name}] Idea completed by fallback provider "
                     f"after [{provider.name}] failed ({status}) -> {fb_dir.name}")
                 return "ok"
@@ -2076,11 +2140,11 @@ def run_idea(provider: Provider, idea: str, time_budget_s: int, _is_fallback: bo
             status = f"{kind}-gaveup"
     elif status == "ok":
         clear_retry(idea)
-    mark_done(idea, status, run_dir)
-    bundle_run_artifacts(run_dir, idea, provider, status)
-    notify_run_complete(provider.name, idea, status, run_dir)
+    mark_done(clean_idea, status, run_dir)
+    bundle_run_artifacts(run_dir, clean_idea, provider, status)
+    notify_run_complete(provider.name, clean_idea, status, run_dir)
     dd_emit_run(provider.name, status)
-    notify_desktop(f"last_second_usage: idea {status}", idea[:120])
+    notify_desktop(f"last_second_usage: idea {status}", clean_idea[:120])
     log(f"[{provider.name}] Idea finished with status: {status}")
     return status
 
@@ -2386,9 +2450,14 @@ def plan_provider(provider: Provider) -> dict:
                 plan["skipped"].append({"idea": idea, "why": "window would close first"})
             continue
         budget_s = min(IDEA_TIMEOUT, max(60, int(sim_minutes * 60)))
+        batch_cost = 0
         for idea in batch:
-            plan["would_run"].append({"idea": idea, "budget_s": budget_s})
-        sim_minutes -= budget_s / 60  # a parallel batch costs one budget of wall-clock
+            clean_idea, cap = parse_idea_runtime(idea)
+            eff = min(budget_s, cap) if cap else budget_s
+            plan["would_run"].append({"idea": clean_idea, "budget_s": eff})
+            batch_cost = max(batch_cost, eff)
+        # A parallel batch costs one budget of wall-clock — the slowest member.
+        sim_minutes -= batch_cost / 60
     return plan
 
 
@@ -2446,7 +2515,9 @@ def cmd_validate() -> bool:
         else:
             mark = _c("ERROR", "31", "1")
             n_bad += 1
-        print(f"  {mark} {i:>2}. {idea[:100]}")
+        _, cap = parse_idea_runtime(idea)
+        cap_note = _c(f"  [max {cap}s]", "36") if cap else ""
+        print(f"  {mark} {i:>2}. {idea[:100]}{cap_note}")
         for e in result.errors:
             print(f"          {_c('✗', '31')} {e}")
         for w in result.warnings:

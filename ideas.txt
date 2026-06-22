@@ -1,7 +1,6 @@
 # One idea per line. Lines starting with # are ignored.
 # The top idea is processed first and moved to ideas_done.txt when run.
 
-For the last_second_usage project: [Integration] Per-run artifact bundler — Zip up prompts, outputs, and logs after a run completes.
 For the last_second_usage project: [Performance] Idea-level timeouts — Let each idea define a max runtime so one slow job doesn't block the queue.
 For the last_second_usage project: [Polish] Run notes panel — Attach short operator notes to a completed run for later review.
 For the last_second_usage project: [Docs] Command cookbook — Add a compact examples section for common `run` and `check` workflows.

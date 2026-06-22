@@ -988,6 +988,80 @@ def test_validator_crash_is_downgraded_to_warning(monkeypatch):
     assert any("boom" in w for w in r.warnings)
 
 
+def test_validate_idea_warns_on_malformed_timeout():
+    r = ls.validate_idea("Refactor the parser module [timeout=5x]")
+    assert r.ok                                       # only a warning, never blocks
+    assert any(w.startswith("timeout") for w in r.warnings), r.warnings
+
+
+def test_validate_idea_accepts_well_formed_timeout():
+    r = ls.validate_idea("Refactor the parser module thoroughly [timeout=2m]")
+    assert r.ok and not r.warnings                    # valid annotation is silent
+
+
+# ---------- per-idea max runtime ----------
+
+@pytest.mark.parametrize("idea, clean, cap", [
+    ("plain idea with no cap", "plain idea with no cap", None),
+    ("do the thing [timeout=90]", "do the thing", 90),
+    ("do the thing [timeout=90s]", "do the thing", 90),
+    ("do the thing [timeout=5m]", "do the thing", 300),
+    ("do the thing [timeout=1h]", "do the thing", 3600),
+    ("UPPER [TIMEOUT=30S]", "UPPER", 30),
+    ("alt spelling [maxtime=45]", "alt spelling", 45),
+    ("mid [timeout=10] sentence", "mid sentence", 10),    # whitespace tidied
+    ("bad value [timeout=5x] kept text", "bad value [timeout=5x] kept text", None),
+    ("zero is no cap [timeout=0]", "zero is no cap", None),
+])
+def test_parse_idea_runtime(idea, clean, cap):
+    assert ls.parse_idea_runtime(idea) == (clean, cap)
+
+
+def test_run_idea_caps_budget_and_strips_annotation(run_idea_env, monkeypatch):
+    monkeypatch.setattr(ls, "DESKTOP_NOTIFY", False)
+    seen = {}
+
+    def fake_run(cmd, **kwargs):
+        seen["cmd"] = cmd
+        seen["timeout"] = kwargs.get("timeout")
+        return _proc(stdout="done", returncode=0)
+
+    monkeypatch.setattr(ls.subprocess, "run", fake_run)
+    status = ls.run_idea(ls.CLAUDE_PROVIDER, "ship a feature [timeout=60]", 600)
+
+    assert status == "ok"
+    assert seen["timeout"] == 60                       # idea cap beat the 600s budget
+    prompt = " ".join(seen["cmd"])
+    assert "ship a feature" in prompt
+    assert "[timeout=60]" not in prompt                # annotation never reaches the model
+
+
+def test_run_idea_keeps_window_budget_when_idea_cap_is_higher(run_idea_env, monkeypatch):
+    monkeypatch.setattr(ls, "DESKTOP_NOTIFY", False)
+    seen = {}
+    monkeypatch.setattr(ls.subprocess, "run",
+                        lambda cmd, **kw: seen.update(timeout=kw.get("timeout"))
+                        or _proc(stdout="done", returncode=0))
+    ls.run_idea(ls.CLAUDE_PROVIDER, "small job [timeout=999]", 120)
+    assert seen["timeout"] == 120                      # window is the tighter bound
+
+
+def test_run_idea_requeues_raw_line_preserving_cap(run_idea_env, monkeypatch):
+    # A timed-out idea must be requeued with its annotation intact so the cap
+    # still applies on the retry.
+    monkeypatch.setattr(ls, "DESKTOP_NOTIFY", False)
+    monkeypatch.setattr(ls, "MAX_IDEA_RETRIES", 2)
+
+    def fake_run(cmd, **kwargs):
+        raise ls.subprocess.TimeoutExpired(cmd, kwargs.get("timeout"))
+
+    monkeypatch.setattr(ls.subprocess, "run", fake_run)
+    status = ls.run_idea(ls.CLAUDE_PROVIDER, "slow job [timeout=5]", 600)
+
+    assert status.startswith("timeout-requeued")
+    assert "slow job [timeout=5]" in ls.pending_ideas()  # raw line, cap preserved
+
+
 def test_run_idea_rejects_invalid_without_running(run_idea_env, monkeypatch):
     monkeypatch.setattr(ls, "VALIDATE_IDEAS", True)
     monkeypatch.setattr(ls, "DESKTOP_NOTIFY", False)  # don't shell out to notify-send
