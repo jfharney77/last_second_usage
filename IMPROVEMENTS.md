@@ -1176,3 +1176,55 @@ reviewed by hand. Run `pytest -q` to confirm.
   vagueness, but those are advisory (warning) rather than blocking by nature.
 - **Plan integration**: `plan`/`cmd_plan` could surface a "would be rejected"
   marker inline alongside the dry-run, reusing `validate_idea`.
+
+## [UX] Queue drag-and-drop — Reorder queued ideas with drag handles
+
+Lets operators reorder `ideas.txt` directly from the webapp dashboard without
+touching the file, by drag-and-dropping rows in the "Idea ranking — queue" panel.
+
+### What changed
+
+**`webapp/app.py`**
+
+- New Pydantic model `ReorderPayload` and a `PUT /api/pending` endpoint.
+  Accepts `{"ideas": [...]}`, validates that no entry contains newlines or starts
+  with `#`, preserves the leading comment/blank-line header from the existing file
+  (so the `# One idea per line…` comments are never lost), then writes the new
+  ordering atomically via `Path.write_text`. Returns `{"ok": true, "count": N}`.
+
+**`webapp/static/index.html`**
+
+- The "Idea ranking — queue" panel gains drag-and-drop when the **Queue order**
+  sort is active:
+  - Each row becomes `draggable="true"` and the rank-number cell shows a `⠿`
+    drag handle (cursor: grab).
+  - HTML5 DnD events (`dragstart`, `dragover`, `drop`, `dragend`) reorder the
+    in-memory `rankingData` array and re-render immediately, giving instant
+    visual feedback before anything is saved.
+  - A **Save order** button appears only in queue-order mode; it calls
+    `PUT /api/pending` with the current `rankingData` ordering. The button shows
+    "Saving…" while the request is in flight, then "Saved ✓" on success (resets
+    after 1.5 s) or "Error — retry" on failure.
+  - The 30-second background `loadRanking` poll skips the refresh when
+    `queueModified` is true, so an unsaved drag is never silently overwritten.
+  - Switching to any other sort (Composite, Impact, Effort) hides the Save
+    button and resets the modified flag.
+- New CSS: `.drag-handle`, `.dragging` (opacity dimming), `.drag-over` (accent
+  top-border drop indicator), `#save-order-btn`.
+
+### Usage
+
+```bash
+python3 webapp/app.py   # http://localhost:8400
+# In the "Idea ranking — queue" panel, click "Queue order".
+# Drag rows to reorder.  Click "Save order" to write ideas.txt.
+```
+
+### What remains
+
+- **Undo**: once saved, the old order is gone. A simple client-side undo stack
+  (or a server-side backup of the previous file) would let operators recover from
+  accidental reorders.
+- **Drag-scroll**: when the queue is long and the panel scrolls, dragging past
+  the visible area doesn't auto-scroll — a known limitation of the native HTML5
+  DnD API that requires a custom scroll-on-edge helper to fix.

@@ -102,6 +102,14 @@
     border-radius: 6px; padding: 10px 16px; text-align: center; flex: 1; min-width: 80px; }
   #analytics .stat .val { font-size: 22px; font-weight: 700; color: var(--accent); }
   #analytics .stat .lbl { font-size: 11px; color: var(--dim); margin-top: 2px; }
+  .drag-handle { cursor: grab; color: var(--dim); font-size: 14px; user-select: none; padding: 0 4px; }
+  .drag-handle:active { cursor: grabbing; }
+  tr.drag-over td { border-top: 2px solid var(--accent); }
+  tr.dragging { opacity: .4; }
+  #save-order-btn { background: var(--ok); color: #0a1f13; border: none; border-radius: 5px;
+    padding: 4px 12px; cursor: pointer; font-size: 12px; font-weight: 600; display: none; }
+  #save-order-btn:hover { filter: brightness(1.1); }
+  #save-order-btn:disabled { opacity: .5; cursor: default; }
   #status-banner {
     padding: 7px 24px; border-bottom: 1px solid var(--border);
     display: flex; align-items: center; gap: 20px; flex-wrap: wrap;
@@ -167,6 +175,7 @@
         <button class="sort-btn" data-sort="impact">Impact ↓</button>
         <button class="sort-btn" data-sort="effort-asc">Effort ↑ (easiest first)</button>
         <button class="sort-btn" data-sort="queue">Queue order</button>
+        <button id="save-order-btn" onclick="saveQueueOrder()">Save order</button>
       </div>
       <div id="ranking-wrap">
         <table id="ranking-table">
@@ -553,8 +562,10 @@ async function loadAnalytics() {
 }
 
 // ---- Idea ranking panel ----
-let rankingData = [];   // raw scored ideas from /api/ranking
+let rankingData = [];   // raw scored ideas from /api/ranking (file order)
 let rankSort = "composite";
+let queueModified = false;
+let dragSrcIndex = null;
 
 function scoreColorClass(v) {
   if (v >= 3) return "high";
@@ -565,15 +576,22 @@ function scoreColorClass(v) {
 
 function renderRanking() {
   const body = document.getElementById("ranking-body");
+  const saveBtn = document.getElementById("save-order-btn");
+  const isDragMode = rankSort === "queue";
+
+  saveBtn.style.display = isDragMode ? "inline-block" : "none";
+  if (!isDragMode) queueModified = false;
+
   if (!rankingData.length) {
     body.innerHTML = `<tr><td colspan="5" style="padding:20px;text-align:center;color:var(--dim)">Queue is empty</td></tr>`;
     return;
   }
-  const sorted = [...rankingData];
+
+  // In drag mode we operate directly on rankingData (file order); other sorts use a copy.
+  const sorted = isDragMode ? rankingData : [...rankingData];
   if (rankSort === "composite") sorted.sort((a, b) => b.composite - a.composite);
   else if (rankSort === "impact")    sorted.sort((a, b) => b.impact - a.impact);
   else if (rankSort === "effort-asc") sorted.sort((a, b) => a.effort - b.effort);
-  // "queue" keeps original order (already the file order)
 
   body.innerHTML = sorted.map((row, i) => {
     const tag = row.tag ? `<span class="rank-tag">${esc(row.tag)}</span>` : "";
@@ -582,17 +600,73 @@ function renderRanking() {
       .replace(/^For the \S+ project:\s*/i, "")
       .replace(/^\[[^\]]+\]\s*/, "");
     const compClass = scoreColorClass(row.composite);
-    return `<tr>
-      <td class="rank-pos">${i + 1}</td>
+    const posCell = isDragMode
+      ? `<span class="drag-handle" title="Drag to reorder">⠿</span>`
+      : `${i + 1}`;
+    return `<tr${isDragMode ? ` draggable="true" data-idx="${i}"` : ""}>
+      <td class="rank-pos">${posCell}</td>
       <td class="rank-idea">${tag}${proj ? proj + " · " : ""}<span>${esc(ideaText)}</span></td>
       <td class="rank-score ${scoreColorClass(row.impact)}">${row.impact}</td>
       <td class="rank-score ${scoreColorClass(-row.effort)}">${row.effort}</td>
       <td class="rank-score ${compClass}">${row.composite >= 0 ? "+" : ""}${row.composite}</td>
     </tr>`;
   }).join("");
+
+  if (isDragMode) {
+    body.querySelectorAll("tr[draggable]").forEach(tr => {
+      tr.addEventListener("dragstart", e => {
+        dragSrcIndex = +tr.dataset.idx;
+        tr.classList.add("dragging");
+        e.dataTransfer.effectAllowed = "move";
+      });
+      tr.addEventListener("dragend", () => {
+        tr.classList.remove("dragging");
+        body.querySelectorAll("tr").forEach(r => r.classList.remove("drag-over"));
+      });
+      tr.addEventListener("dragover", e => {
+        e.preventDefault();
+        e.dataTransfer.dropEffect = "move";
+        body.querySelectorAll("tr").forEach(r => r.classList.remove("drag-over"));
+        tr.classList.add("drag-over");
+      });
+      tr.addEventListener("drop", e => {
+        e.preventDefault();
+        const toIndex = +tr.dataset.idx;
+        if (dragSrcIndex === null || dragSrcIndex === toIndex) return;
+        const [moved] = rankingData.splice(dragSrcIndex, 1);
+        rankingData.splice(toIndex, 0, moved);
+        dragSrcIndex = null;
+        queueModified = true;
+        renderRanking();
+      });
+    });
+  }
+}
+
+async function saveQueueOrder() {
+  const btn = document.getElementById("save-order-btn");
+  btn.disabled = true;
+  btn.textContent = "Saving…";
+  try {
+    const ideas = rankingData.map(r => r.idea);
+    const res = await fetch("/api/pending", {
+      method: "PUT",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({ideas}),
+    });
+    if (!res.ok) throw new Error(await res.text());
+    queueModified = false;
+    btn.textContent = "Saved ✓";
+    setTimeout(() => { btn.textContent = "Save order"; btn.disabled = false; }, 1500);
+  } catch (e) {
+    btn.textContent = "Error — retry";
+    btn.disabled = false;
+    console.error("saveQueueOrder failed:", e);
+  }
 }
 
 async function loadRanking() {
+  if (queueModified) return; // don't clobber in-progress drag edits
   try {
     const d = await (await fetch("/api/ranking")).json();
     rankingData = d.ideas || [];

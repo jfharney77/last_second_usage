@@ -347,3 +347,5 @@
 2026-06-22 10:49 [ok] For the sim_digrading project: [New capability] LLM-based failure detection evaluator — Score how outputs degrade with failures. -> masterloop (opus)
 2026-06-22 10:50 [ok] For the stock-agents project: [New capability] Alert system — Notify when buy timing changes for watched stocks. -> masterloop (opus)
 2026-06-22 10:52 [ok] For the mockups project: [Polish] Hover zoom tooltip — On each mockup thumbnail in any index page, show a larger preview in a floating tooltip on hover so reviewers can inspect details without opening a new tab. -> masterloop (sonnet)
+2026-06-22 10:52 [ok] For the last_second_usage project: [Robustness] Input validation framework — Pre-check idea inputs before execution. -> masterloop (opus)
+2026-06-22 10:55 [ok] For the sim_digrading project: [New capability] Batch mode — Run multiple scenarios and generate statistical reports. -> masterloop (opus)

@@ -18,6 +18,7 @@ from pathlib import Path
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(BASE_DIR))  # so we can reuse last_second's provider logic
@@ -142,6 +143,31 @@ def get_pending():
         ideas = [ln.strip() for ln in IDEAS_FILE.read_text().splitlines()
                  if ln.strip() and not ln.strip().startswith("#")]
     return {"ideas": ideas}
+
+
+class ReorderPayload(BaseModel):
+    ideas: list[str]
+
+
+@app.put("/api/pending")
+def reorder_pending(payload: ReorderPayload):
+    """Rewrite ideas.txt with a new ordering, preserving leading comment/blank lines."""
+    for idea in payload.ideas:
+        if "\n" in idea or "\r" in idea:
+            raise HTTPException(400, "idea text must not contain newlines")
+        if idea.strip().startswith("#"):
+            raise HTTPException(400, "idea text must not start with #")
+    # Collect leading comment/blank header lines from the current file
+    header: list[str] = []
+    if IDEAS_FILE.exists():
+        for line in IDEAS_FILE.read_text().splitlines():
+            if line.strip() == "" or line.strip().startswith("#"):
+                header.append(line)
+            else:
+                break
+    lines = header + list(payload.ideas)
+    IDEAS_FILE.write_text("\n".join(lines) + "\n")
+    return {"ok": True, "count": len(payload.ideas)}
 
 
 @app.get("/api/quota")
