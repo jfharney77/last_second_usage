@@ -76,6 +76,13 @@ Run-completion notifier (optional; off unless WEBHOOK_URL is set):
                                       "discord.com/api/webhooks") is auto-detected
                                       and sent a Discord {"content": ...} message.
 
+Desktop toast notifications (optional; on by default):
+    DESKTOP_NOTIFY     default 1    - set to 0 to silence desktop toasts entirely.
+                                      Fires once when an idea starts running and once
+                                      when it finishes. Uses notify-send (Linux),
+                                      PowerShell WinRT toast (WSL/Windows), or
+                                      osascript (macOS), whichever is found first.
+
 Discord control bot (optional; off unless DISCORD_BOT_TOKEN is set; `discord` cmd):
     DISCORD_BOT_TOKEN     default ""  - bot token; enables the `discord` command.
                                         Needs the `discord.py` package installed.
@@ -175,6 +182,7 @@ CLAUDE_FLAGS = os.getenv("CLAUDE_FLAGS", "--permission-mode acceptEdits").split(
 WEBHOOK_URL = os.getenv("WEBHOOK_URL", "").strip()
 WEBHOOK_TIMEOUT = int(os.getenv("WEBHOOK_TIMEOUT", "10"))
 WEBHOOK_NOTIFY_ON = os.getenv("WEBHOOK_NOTIFY_ON", "all").strip()
+DESKTOP_NOTIFY = os.getenv("DESKTOP_NOTIFY", "1").strip().lower() not in ("0", "", "false", "no")
 
 # ---------- Discord bot control (optional; off unless DISCORD_BOT_TOKEN set) ----------
 # A small Discord bot lets you drive the same commands from a chat channel
@@ -1188,6 +1196,62 @@ def notify_run_complete(provider_name: str, idea: str, status: str, run_dir: Pat
         return False
 
 
+def _is_wsl() -> bool:
+    """Return True when running inside WSL (Windows Subsystem for Linux)."""
+    try:
+        return "microsoft" in Path("/proc/sys/kernel/osrelease").read_text().lower()
+    except OSError:
+        return False
+
+
+def notify_desktop(summary: str, body: str = "") -> None:
+    """Fire a desktop toast notification. Best-effort: failures are logged silently.
+
+    Discovery order: notify-send (Linux), PowerShell WinRT toast (WSL/Windows),
+    osascript (macOS). Set DESKTOP_NOTIFY=0 to disable entirely.
+    """
+    if not DESKTOP_NOTIFY:
+        return
+    # Sanitize for safe shell embedding (single-quotes in the summary/body).
+    safe_s = summary.replace('"', "'").replace("\n", " ")[:80]
+    safe_b = body.replace('"', "'").replace("\n", " ")[:160]
+    try:
+        if shutil.which("notify-send"):
+            subprocess.run(
+                ["notify-send", "--app-name=last_second_usage",
+                 "--expire-time=8000", safe_s, safe_b],
+                capture_output=True, timeout=5,
+            )
+        elif _is_wsl() and shutil.which("powershell.exe"):
+            # WSL2 -> Windows toast via WinRT. No external modules needed.
+            ps = (
+                "[Windows.UI.Notifications.ToastNotificationManager,"
+                " Windows.UI.Notifications, ContentType = WindowsRuntime] > $null; "
+                "$t = [Windows.UI.Notifications.ToastTemplateType]::ToastText02; "
+                "$x = [Windows.UI.Notifications.ToastNotificationManager]"
+                "::GetTemplateContent($t); "
+                f'$x.GetElementsByTagName("text")[0].AppendChild('
+                f'$x.CreateTextNode("{safe_s}")) > $null; '
+                f'$x.GetElementsByTagName("text")[1].AppendChild('
+                f'$x.CreateTextNode("{safe_b}")) > $null; '
+                "$n = [Windows.UI.Notifications.ToastNotification]::new($x); "
+                '[Windows.UI.Notifications.ToastNotificationManager]'
+                '::CreateToastNotifier("last_second_usage").Show($n);'
+            )
+            subprocess.run(
+                ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", ps],
+                capture_output=True, timeout=15,
+            )
+        elif shutil.which("osascript"):
+            subprocess.run(
+                ["osascript", "-e",
+                 f'display notification "{safe_b}" with title "{safe_s}"'],
+                capture_output=True, timeout=5,
+            )
+    except Exception as e:
+        log(f"Desktop notification failed: {e}")
+
+
 # ---------- running an idea ----------
 
 def slugify(text: str) -> str:
@@ -1348,6 +1412,7 @@ def _is_fallback_failure(status: str, combined: str) -> bool:
 def run_idea(provider: Provider, idea: str, time_budget_s: int, _is_fallback: bool = False) -> str:
     run_dir = _make_run_dir(idea)
     log(f"[{provider.name}] Running idea in {run_dir.name} (budget {time_budget_s}s): {idea}")
+    notify_desktop("last_second_usage: running idea", idea[:120])
     status, combined = _execute_run(provider, idea, run_dir, time_budget_s)
 
     # Multi-provider fallback: a rate-limit or server (5xx) failure on the primary
@@ -1364,6 +1429,7 @@ def run_idea(provider: Provider, idea: str, time_budget_s: int, _is_fallback: bo
                 clear_retry(idea)
                 mark_done(idea, "ok", fb_dir)
                 notify_run_complete(fb.name, idea, "ok", fb_dir)
+                notify_desktop("last_second_usage: idea ok (via fallback)", idea[:120])
                 log(f"[{fb.name}] Idea completed by fallback provider "
                     f"after [{provider.name}] failed ({status}) -> {fb_dir.name}")
                 return "ok"
@@ -1384,6 +1450,7 @@ def run_idea(provider: Provider, idea: str, time_budget_s: int, _is_fallback: bo
         clear_retry(idea)
     mark_done(idea, status, run_dir)
     notify_run_complete(provider.name, idea, status, run_dir)
+    notify_desktop(f"last_second_usage: idea {status}", idea[:120])
     log(f"[{provider.name}] Idea finished with status: {status}")
     return status
 

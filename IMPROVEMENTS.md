@@ -737,3 +737,51 @@ elif cmd == "check":
 `cmd_check()` already returned a `bool` (`did_work`) — the exit code just
 surfaces that value to the shell. No other behavior changes; `watch` mode calls
 `cmd_check()` directly and is unaffected.
+
+## [Polish] Desktop notification when a run fires
+
+Fires a system toast notification when an idea starts running and again when it
+completes, so the trigger is visible without watching the terminal.
+
+### What changed (`last_second.py`)
+
+- New **`DESKTOP_NOTIFY`** constant (default `1`; set to `0` to suppress all
+  toasts) near the other notifier config vars. Documented in the module docstring.
+- **`_is_wsl()`** — reads `/proc/sys/kernel/osrelease` to detect WSL; safe
+  `OSError` fallback returns `False`.
+- **`notify_desktop(summary, body="")`** — best-effort toast dispatcher:
+  1. **`notify-send`** (native Linux desktops) — `--app-name=last_second_usage`,
+     8-second expiry.
+  2. **PowerShell WinRT toast** (WSL → Windows) — uses the built-in
+     `Windows.UI.Notifications` WinRT API via `powershell.exe`, no extra packages
+     required. Triggered only when `_is_wsl()` and `powershell.exe` is on PATH.
+  3. **`osascript`** (macOS) — `display notification` with title.
+  - Falls back silently if no tool is found. Exceptions are caught and logged
+    (same best-effort contract as `notify_run_complete`).
+  - Double-quotes in summary/body are replaced with single-quotes before
+    embedding in shell strings, preventing injection.
+- **`run_idea()`** — two new `notify_desktop` calls:
+  - On start (right after the "Running idea" log): `"last_second_usage: running
+    idea"` + truncated idea text, so you see the trigger fire immediately.
+  - On completion (after `mark_done`/`notify_run_complete`): `"last_second_usage:
+    idea <status>"` + truncated idea text.
+  - Also fires on fallback-provider success (between `notify_run_complete` and
+    the `return "ok"`), indicating the fallback completed the work.
+
+### Tests (`test_last_second.py`)
+
+Added 5 tests:
+- `test_notify_desktop_disabled` — `DESKTOP_NOTIFY=False` → no subprocess.
+- `test_notify_desktop_uses_notify_send` — `notify-send` first when available.
+- `test_notify_desktop_uses_powershell_on_wsl` — PowerShell path on WSL.
+- `test_notify_desktop_swallows_errors` — `OSError` from subprocess never raises.
+- `test_notify_desktop_sanitizes_quotes` — double-quotes → single-quotes in PS script.
+
+### What remains
+
+- **`notify-test` extension**: the existing `notify-test` command only covers
+  webhook notifications; a parallel `--desktop` flag could fire a test toast for
+  quick setup verification.
+- **Custom urgency / icon**: `notify-send` supports `--urgency` and `--icon`;
+  these could be exposed as `DESKTOP_NOTIFY_URGENCY` / `DESKTOP_NOTIFY_ICON` env
+  vars if operators want finer control.

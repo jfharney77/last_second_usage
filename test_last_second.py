@@ -640,6 +640,82 @@ def test_notify_skipped_for_unmatched_status(monkeypatch, tmp_path):
     assert ls.notify_run_complete("claude", "idea", "exit-1", tmp_path / "run") is False
 
 
+# ---------- desktop notifications ----------
+
+def test_notify_desktop_disabled(monkeypatch):
+    """DESKTOP_NOTIFY=False means no subprocess is spawned."""
+    monkeypatch.setattr(ls, "DESKTOP_NOTIFY", False)
+    calls = []
+    monkeypatch.setattr(ls.subprocess, "run", lambda *a, **k: calls.append(a))
+    ls.notify_desktop("summary", "body")
+    assert calls == []
+
+
+def test_notify_desktop_uses_notify_send(monkeypatch):
+    """notify-send is preferred when available."""
+    monkeypatch.setattr(ls, "DESKTOP_NOTIFY", True)
+    monkeypatch.setattr(ls.shutil, "which", lambda x: "/usr/bin/" + x if x == "notify-send" else None)
+    captured = {}
+
+    def fake_run(cmd, **kw):
+        captured["cmd"] = cmd
+        return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(ls.subprocess, "run", fake_run)
+    ls.notify_desktop("Test title", "Test body")
+    assert captured["cmd"][0] == "notify-send"
+    assert "Test title" in captured["cmd"]
+
+
+def test_notify_desktop_uses_powershell_on_wsl(monkeypatch):
+    """On WSL (no notify-send), falls back to powershell.exe."""
+    monkeypatch.setattr(ls, "DESKTOP_NOTIFY", True)
+    monkeypatch.setattr(ls.shutil, "which",
+                        lambda x: "/usr/bin/powershell.exe" if x == "powershell.exe" else None)
+    monkeypatch.setattr(ls, "_is_wsl", lambda: True)
+    captured = {}
+
+    def fake_run(cmd, **kw):
+        captured["cmd"] = cmd
+        return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(ls.subprocess, "run", fake_run)
+    ls.notify_desktop("Running idea", "some idea text")
+    assert captured["cmd"][0] == "powershell.exe"
+    assert "Running idea" in captured["cmd"][-1]
+
+
+def test_notify_desktop_swallows_errors(monkeypatch):
+    """subprocess failures are caught and never propagate."""
+    monkeypatch.setattr(ls, "DESKTOP_NOTIFY", True)
+    monkeypatch.setattr(ls.shutil, "which", lambda x: "/usr/bin/" + x if x == "notify-send" else None)
+
+    def _raise(*a, **k):
+        raise OSError("no daemon")
+
+    monkeypatch.setattr(ls.subprocess, "run", _raise)
+    ls.notify_desktop("title", "body")  # must not raise
+
+
+def test_notify_desktop_sanitizes_quotes(monkeypatch):
+    """Double-quotes in summary/body are replaced with single-quotes."""
+    monkeypatch.setattr(ls, "DESKTOP_NOTIFY", True)
+    monkeypatch.setattr(ls.shutil, "which",
+                        lambda x: "/usr/bin/powershell.exe" if x == "powershell.exe" else None)
+    monkeypatch.setattr(ls, "_is_wsl", lambda: True)
+    captured = {}
+
+    def fake_run(cmd, **kw):
+        captured["cmd"] = cmd
+        return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(ls.subprocess, "run", fake_run)
+    ls.notify_desktop('idea "quoted"', 'body with "quotes"')
+    ps_cmd = captured["cmd"][-1]
+    assert '"quoted"' not in ps_cmd   # double-quotes were sanitized
+    assert "'quoted'" in ps_cmd
+
+
 # ---------- multi-provider fallback ----------
 
 def test_is_fallback_failure_matches_limit_and_5xx():
