@@ -1,21 +1,3 @@
-For the stock-agents project: [Integration] Options chain analysis — Analyze call/put spreads for the stock.
-For the stock-agents project: [New capability] Macro sentiment analysis — Score overall market sentiment.
-For the stock-agents project: [Polish] Historical buy timing success rate — Track accuracy of past recommendations.
-For the stock-agents project: [Performance] Cached earnings transcripts — Reuse parsed earnings call transcripts.
-For the stock-agents project: [UX] Earnings calendar strip — Show upcoming earnings dates in a horizontal timeline.
-For the stock-agents project: [Integration] SEC filing quick links — Deep-link directly to the latest 10-K/10-Q and 8-K filings used in the report.
-For the stock-agents project: [Polish] Analyst confidence gauge — Summarize the final recommendation confidence in a single, visible meter.
-For the stock-agents project: [Performance] Cached price history fetch — Reuse recent market data so repeated reports don't keep refetching the same quotes.
-For the stock-agents project: [Docs] One-page methodology appendix — Add a concise appendix describing how the pipeline turns research into buy timing.
-For the stock-agents project: [Polish] Ticker auto-complete — Add a small local lookup of common ticker symbols that suggests completions as the user types the company name, reducing typos and failed lookups.
-For the stock-agents project: [Dev ergo] `--json` output flag — Add a `--json` flag that writes the final report as a machine-readable JSON file alongside the markdown, making it easy to pipe into downstream scripts or dashboards.
-For the stock-agents project: [New capability] Watchlist mode — Add a `--watchlist <file>` flag that reads a newline-separated list of tickers/companies, runs the full pipeline for each sequentially, and writes a combined `watchlist_report_<date>.md` with a ranked comparison table (buy-timing score, confidence, earnings date) at the top followed by individual company sections.
-For the triptris project: [UX] Editable closet inventory — Delete/adjust/add items before planning.
-For the triptris project: [New capability] "What did the optimizer cut?" view — Show rejected options with reasons.
-For the triptris project: [Performance] Concurrent vision calls — Run closet and suitcase analysis in parallel.
-For the triptris project: [Polish] Cost-savings callout — Highlight "Packed X items from closet — $0 bag fee".
-For the triptris project: [Polish] Packing list PDF export — Offline reference checklist.
-For the triptris project: [Polish] Multi-trip history — Reuse previous closet inventories.
 For the triptris project: [New capability] ICS calendar export — "Pack: bring X, buy Y" calendar event.
 For the triptris project: [New capability] Weather-based packing alerts — Notify if weather changes after packing planned.
 For the triptris project: [Integration] Airline baggage policy API — Auto-fetch current baggage fees by airline.

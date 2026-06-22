@@ -1,4 +1,3 @@
 # One idea per line. Lines starting with # are ignored.
 # The top idea is processed first and moved to ideas_done.txt when run.
 
-For the last_second_usage project: [New capability] Ideas analytics dashboard — Add a `stats` subcommand (or web page) that reads `ideas_done.txt` and renders a breakdown: ideas completed per project, average token cost per category tag (`[UX]`, `[Polish]`, etc.), and a timeline of completion dates, so operators can see where effort is going.

@@ -1,8 +1,1 @@
-For the projects_landing project: [UX] Repo freshness heatmap — Show activity intensity by project age and last commit date.
-For the projects_landing project: [Integration] Search inside README files — Let the dashboard search README content, not just file names.
-For the projects_landing project: [New capability] Custom grouping rules — Allow users to define their own project groupings beyond top-level folders.
-For the projects_landing project: [Polish] Stack overlap matrix — Show which projects share the same languages or frameworks.
-For the projects_landing project: [Docs] Dashboard keyboard help card — Add a compact shortcut reference in the footer of the landing page.
-For the projects_landing project: [Polish] `git status` dirty indicator — Show a small orange dot on any project card that has uncommitted changes, using a quick `git status --porcelain` check, so it's obvious which projects have unsaved work.
-For the projects_landing project: [Dev ergo] One-click `copy path` — Add a tiny clipboard icon on each project card that copies the absolute filesystem path to the clipboard, saving the manual lookup when opening a terminal.
-For the projects_landing project: [New capability] Per-project health score — Compute a 0–100 health score for each project card based on weighted signals: days since last commit (staleness), presence of README, open port reachability, and passing `git status` (clean working tree), then display it as a coloured ring badge on each card.
+

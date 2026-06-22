@@ -913,6 +913,7 @@ def test_run_idea_falls_back_on_server_error(run_idea_env, monkeypatch):
 def test_run_idea_no_fallback_when_disabled(run_idea_env, monkeypatch):
     monkeypatch.setattr(ls, "FALLBACK_ENABLED", False)
     monkeypatch.setattr(ls, "RETRY_ON_ERROR", False)  # isolate: no error retry here
+    monkeypatch.setattr(ls, "DESKTOP_NOTIFY", False)  # notify-send would pollute `calls`
     calls = []
 
     def fake_run(cmd, **kwargs):
