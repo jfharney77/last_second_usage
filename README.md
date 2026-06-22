@@ -113,6 +113,32 @@ Use `WEBHOOK_NOTIFY_ON` to filter by status (comma list, prefix-matched), e.g.
 `WEBHOOK_NOTIFY_ON=ok,timeout-gaveup` to only ping on successes and final
 timeouts; the default `all` notifies on every completion.
 
+## Datadog metrics export (opt-in)
+
+Set `DATADOG_API_KEY` and the tool pushes token-usage and run metrics to the
+[Datadog metrics API](https://docs.datadoghq.com/api/latest/metrics/) so the
+queue can be graphed and alerted on alongside the rest of your monitoring:
+
+| Metric | Type | Emitted | Tags |
+| --- | --- | --- | --- |
+| `last_second_usage.run.completed` | count | per finished run | `provider`, `status` (ok/timeout/limit/error), `ok` |
+| `last_second_usage.tokens.used` | gauge | per check / `status` | `provider` |
+| `last_second_usage.usage.percent` | gauge | per check / `status` | `provider` |
+| `last_second_usage.minutes_left` | gauge | per check / `status` | `provider` |
+| `last_second_usage.ideas.pending` | gauge | per check / `status` | `provider` |
+
+Every metric is also tagged `project:<dir>` plus anything in `DATADOG_TAGS`. The
+metric name prefix is configurable with `DATADOG_METRIC_PREFIX`. Pick the region
+host with `DATADOG_SITE` (`datadoghq.com`, `datadoghq.eu`, `us5.datadoghq.com`,
+…). Export is best-effort — a bad key or network hiccup is logged and never
+interrupts or fails a run.
+
+```bash
+export DATADOG_API_KEY="<your-api-key>"
+export DATADOG_SITE="datadoghq.com"           # optional; this is the default
+python3 last_second.py datadog-test           # push a snapshot to verify wiring
+```
+
 ## Discord control bot (opt-in)
 
 Beyond one-way notifications, you can **drive runs from a Discord channel**. The
@@ -249,6 +275,11 @@ Add ideas by appending lines to `ideas.txt` (top idea runs first). Each run:
 | `DISCORD_PREFIX` | `!` | Command prefix the bot listens for |
 | `DISCORD_CHANNEL_ID` | _(empty)_ | Restrict control to this channel id (empty = any) |
 | `DISCORD_ALLOWED_USERS` | _(empty)_ | Comma list of user ids allowed to issue commands (empty = any) |
+| `DATADOG_API_KEY` | _(empty)_ | Enables pushing token/idea metrics to the Datadog metrics API when set |
+| `DATADOG_SITE` | `datadoghq.com` | Datadog region host (e.g. `datadoghq.eu`, `us5.datadoghq.com`) |
+| `DATADOG_METRIC_PREFIX` | `last_second_usage` | Prefix for every exported metric name |
+| `DATADOG_TAGS` | _(empty)_ | Comma list of extra `key:value` tags applied to every metric |
+| `DATADOG_TIMEOUT` | `10` | Datadog submission timeout (seconds) |
 
 For fully autonomous runs (letting ideas execute shell commands without
 prompts) set `CLAUDE_FLAGS="--dangerously-skip-permissions"` — runs happen in

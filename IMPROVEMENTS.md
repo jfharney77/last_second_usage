@@ -862,3 +862,66 @@ Added 12 tests:
 - `test_cmd_resume_when_not_paused` — graceful "was not paused" message
 - `test_cmd_resume_tolerates_legacy_pause_file` — resumes cleanly from old format
 - `test_process_provider_skips_when_paused` — end-to-end: provider returns False, queue untouched
+
+---
+
+## [Integration] Metrics export to Datadog
+
+Push token-usage and run/idea metrics to the Datadog metrics API so the queue
+can be graphed and alerted on alongside the rest of your monitoring. Entirely
+opt-in (off unless `DATADOG_API_KEY` is set) and best-effort: every submission is
+wrapped so a bad key or a network hiccup only logs a line and never interrupts or
+fails a run — same discipline as the existing webhook notifier.
+
+### What it does
+
+When `DATADOG_API_KEY` is set, metrics are POSTed to the Datadog v1 series
+endpoint (`https://api.<DATADOG_SITE>/api/v1/series`, header `DD-API-KEY`):
+
+| Metric | Type | Emitted | Tags |
+| --- | --- | --- | --- |
+| `last_second_usage.run.completed` | count | per finished run (incl. fallback success) | `provider`, `status` (ok/timeout/limit/error), `ok` |
+| `last_second_usage.tokens.used` | gauge | per check (`process_provider`) | `provider` |
+| `last_second_usage.usage.percent` | gauge | per check | `provider` |
+| `last_second_usage.minutes_left` | gauge | per check | `provider` |
+| `last_second_usage.ideas.pending` | gauge | per check | `provider` |
+
+Every metric is also tagged `project:<dir>` plus anything in `DATADOG_TAGS`. Run
+status is bucketed (ok/timeout/limit/error) before tagging so tag cardinality
+stays bounded. Gauges skip any value that's `None`, so a partial window (e.g.
+unknown percent) still reports what it can.
+
+### How to use
+
+```bash
+export DATADOG_API_KEY="<your-api-key>"
+export DATADOG_SITE="datadoghq.com"      # optional; or datadoghq.eu / us5.datadoghq.com / …
+python3 last_second.py datadog-test       # push a snapshot to verify wiring
+```
+
+The metric name prefix (`DATADOG_METRIC_PREFIX`), submission timeout
+(`DATADOG_TIMEOUT`), and extra tags (`DATADOG_TAGS`) are all env-configurable.
+
+### Implementation
+
+- New env block (`last_second.py` ~L199–216): `DATADOG_API_KEY`, `DATADOG_SITE`,
+  `DATADOG_METRIC_PREFIX`, `DATADOG_TIMEOUT`, `DATADOG_TAGS`.
+- New helpers: `_dd_tags`, `_dd_point`, `dd_submit` (the best-effort POST),
+  `dd_emit_run` (per-run count), `dd_emit_window` (gauges).
+- Hooks: `run_idea` (normal + fallback-success paths) calls `dd_emit_run`;
+  `process_provider` calls `dd_emit_window` right after it computes the live
+  window. Both sit next to the existing `notify_*` calls.
+- New `datadog-test` CLI command + dispatch entry; docs added to the module
+  docstring help, the README prose section, and the README env-var table.
+
+Uses only the stdlib (`urllib.request`, `json`, `time`) — no new dependency, no
+`datadog`/`datadogpy` package required.
+
+### Verification note
+
+Python execution required interactive approval that wasn't granted in this
+session, so `py_compile`/`pytest` could not be auto-run here. The changes are
+additive and isolated (no existing function signatures or behavior changed; all
+new code is gated behind `DATADOG_API_KEY`), and no existing test references the
+command list or help text. Run `python3 -m pytest test_last_second.py -q` and
+`python3 last_second.py datadog-test` to confirm locally.

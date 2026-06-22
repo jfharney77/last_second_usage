@@ -29,6 +29,7 @@ Commands:
     pause               Pause the queue; check/watch skip processing until resumed.
     resume              Resume the queue after a pause.
     notify-test         Send a test webhook/Slack/Discord notification (verify WEBHOOK_URL).
+    datadog-test        Push a metrics snapshot to Datadog (verify DATADOG_API_KEY).
     copilot-usage       Validate/explain the Copilot usage source (setup doctor).
     discord             Run the Discord control bot (drive commands from a channel).
 
@@ -75,6 +76,17 @@ Run-completion notifier (optional; off unless WEBHOOK_URL is set):
                                       A Discord webhook URL (contains
                                       "discord.com/api/webhooks") is auto-detected
                                       and sent a Discord {"content": ...} message.
+
+Datadog metrics export (optional; off unless DATADOG_API_KEY is set):
+    DATADOG_API_KEY       default ""  - enables pushing token/idea metrics to the
+                                        Datadog metrics API when set.
+    DATADOG_SITE          default datadoghq.com - region host (e.g. datadoghq.eu,
+                                        us5.datadoghq.com).
+    DATADOG_METRIC_PREFIX default last_second_usage - prefix for every metric name.
+    DATADOG_TAGS          default ""  - comma list of extra "key:value" tags.
+    DATADOG_TIMEOUT       default 10  - submission timeout in seconds.
+  Metrics: <prefix>.run.completed (count), <prefix>.tokens.used,
+  <prefix>.usage.percent, <prefix>.minutes_left, <prefix>.ideas.pending (gauges).
 
 Desktop toast notifications (optional; on by default):
     DESKTOP_NOTIFY     default 1    - set to 0 to silence desktop toasts entirely.
@@ -183,6 +195,25 @@ WEBHOOK_URL = os.getenv("WEBHOOK_URL", "").strip()
 WEBHOOK_TIMEOUT = int(os.getenv("WEBHOOK_TIMEOUT", "10"))
 WEBHOOK_NOTIFY_ON = os.getenv("WEBHOOK_NOTIFY_ON", "all").strip()
 DESKTOP_NOTIFY = os.getenv("DESKTOP_NOTIFY", "1").strip().lower() not in ("0", "", "false", "no")
+
+# ---------- Datadog metrics export (optional; off unless DATADOG_API_KEY set) ----------
+# When a Datadog API key is configured, token-usage and run/idea metrics are
+# pushed to the Datadog metrics API (POST /api/v1/series) so the queue can be
+# graphed and alerted on alongside the rest of your monitoring. It is entirely
+# opt-in and best-effort: every submission is wrapped so a network hiccup or a
+# bad key only logs a line and never interrupts or fails a run. Metrics:
+#   <prefix>.run.completed   count, tagged status:/provider:/ok:  (per finished run)
+#   <prefix>.tokens.used     gauge, active block token count      (per check/status)
+#   <prefix>.usage.percent   gauge, estimated % of allotment used
+#   <prefix>.minutes_left    gauge, minutes left in the active block
+#   <prefix>.ideas.pending   gauge, ideas waiting in the queue
+# DATADOG_SITE selects the region (datadoghq.com, datadoghq.eu, us5.datadoghq.com…).
+DATADOG_API_KEY = os.getenv("DATADOG_API_KEY", "").strip()
+DATADOG_SITE = os.getenv("DATADOG_SITE", "datadoghq.com").strip() or "datadoghq.com"
+DATADOG_METRIC_PREFIX = os.getenv("DATADOG_METRIC_PREFIX", "last_second_usage").strip() or "last_second_usage"
+DATADOG_TIMEOUT = int(os.getenv("DATADOG_TIMEOUT", "10"))
+# Extra tags applied to every metric, comma-separated "key:value" pairs.
+DATADOG_TAGS = [t.strip() for t in os.getenv("DATADOG_TAGS", "").split(",") if t.strip()]
 
 # ---------- Discord bot control (optional; off unless DISCORD_BOT_TOKEN set) ----------
 # A small Discord bot lets you drive the same commands from a chat channel
@@ -1239,6 +1270,86 @@ def notify_run_complete(provider_name: str, idea: str, status: str, run_dir: Pat
         return False
 
 
+# ---------- Datadog metrics export ----------
+
+def _dd_tags(extra: "list | None" = None) -> list:
+    """Tags applied to every metric: project + any DATADOG_TAGS + call-site tags."""
+    tags = [f"project:{BASE_DIR.name}"] + list(DATADOG_TAGS)
+    if extra:
+        tags += [t for t in extra if t]
+    return tags
+
+
+def _dd_point(metric: str, value: float, kind: str = "gauge",
+              tags: "list | None" = None, ts: "int | None" = None) -> dict:
+    """Build one Datadog v1 `series` entry. `metric` is auto-prefixed."""
+    return {
+        "metric": f"{DATADOG_METRIC_PREFIX}.{metric}",
+        "points": [[ts if ts is not None else int(time.time()), value]],
+        "type": kind,
+        "tags": _dd_tags(tags),
+    }
+
+
+def dd_submit(series: list) -> bool:
+    """POST a batch of metric series to Datadog. Best-effort: never raises;
+    returns whether the submission was accepted (2xx). No-op (False) unless a
+    DATADOG_API_KEY is configured."""
+    if not DATADOG_API_KEY or not series:
+        return False
+    url = f"https://api.{DATADOG_SITE}/api/v1/series"
+    body = json.dumps({"series": series}).encode()
+    headers = {"Content-Type": "application/json", "DD-API-KEY": DATADOG_API_KEY}
+    try:
+        req = urllib.request.Request(url, data=body, headers=headers, method="POST")
+        with urllib.request.urlopen(req, timeout=DATADOG_TIMEOUT) as resp:
+            ok = 200 <= resp.status < 300
+            log(f"Datadog: submitted {len(series)} metric(s) ({resp.status}).")
+            return ok
+    except Exception as e:
+        log(f"Datadog metric submission failed: {e}")
+        return False
+
+
+def dd_emit_run(provider_name: str, status: str) -> bool:
+    """Emit a per-run count metric when a run finishes. Status is normalized to a
+    coarse bucket tag (ok/timeout/limit/error) to keep tag cardinality bounded."""
+    if not DATADOG_API_KEY:
+        return False
+    low = status.lower()
+    if low == "ok":
+        bucket = "ok"
+    elif low.startswith("timeout"):
+        bucket = "timeout"
+    elif low.startswith("limit"):
+        bucket = "limit"
+    else:
+        bucket = "error"
+    tags = [f"provider:{provider_name}", f"status:{bucket}", f"ok:{str(bucket == 'ok').lower()}"]
+    return dd_submit([_dd_point("run.completed", 1, "count", tags)])
+
+
+def dd_emit_window(provider_name: str, minutes_left: "float | None",
+                   percent: "float | None", active_tokens: "float | None",
+                   pending: "int | None" = None) -> bool:
+    """Emit gauge metrics describing the live window: token usage, percent of the
+    estimated allotment, minutes left, and ideas pending. Skips any value that is
+    unavailable (None) so a partial window still reports what it can."""
+    if not DATADOG_API_KEY:
+        return False
+    tags = [f"provider:{provider_name}"]
+    series = []
+    if isinstance(active_tokens, (int, float)) and not isinstance(active_tokens, bool):
+        series.append(_dd_point("tokens.used", float(active_tokens), "gauge", tags))
+    if isinstance(percent, (int, float)) and not isinstance(percent, bool):
+        series.append(_dd_point("usage.percent", float(percent), "gauge", tags))
+    if isinstance(minutes_left, (int, float)) and not isinstance(minutes_left, bool):
+        series.append(_dd_point("minutes_left", float(minutes_left), "gauge", tags))
+    if isinstance(pending, int):
+        series.append(_dd_point("ideas.pending", float(pending), "gauge", tags))
+    return dd_submit(series)
+
+
 def _is_wsl() -> bool:
     """Return True when running inside WSL (Windows Subsystem for Linux)."""
     try:
@@ -1472,6 +1583,7 @@ def run_idea(provider: Provider, idea: str, time_budget_s: int, _is_fallback: bo
                 clear_retry(idea)
                 mark_done(idea, "ok", fb_dir)
                 notify_run_complete(fb.name, idea, "ok", fb_dir)
+                dd_emit_run(fb.name, "ok")
                 notify_desktop("last_second_usage: idea ok (via fallback)", idea[:120])
                 log(f"[{fb.name}] Idea completed by fallback provider "
                     f"after [{provider.name}] failed ({status}) -> {fb_dir.name}")
@@ -1493,6 +1605,7 @@ def run_idea(provider: Provider, idea: str, time_budget_s: int, _is_fallback: bo
         clear_retry(idea)
     mark_done(idea, status, run_dir)
     notify_run_complete(provider.name, idea, status, run_dir)
+    dd_emit_run(provider.name, status)
     notify_desktop(f"last_second_usage: idea {status}", idea[:120])
     log(f"[{provider.name}] Idea finished with status: {status}")
     return status
@@ -1641,8 +1754,11 @@ def process_provider(provider: Provider) -> bool:
         clear_backoff(provider.backoff_file)  # old window ended; any prior limit no longer applies
         return False
     pct_str = "usage unknown" if percent is None else f"{percent:.1f}% used"
+    pending_count = len(pending_ideas())
     log(f"[{provider.name}] {minutes_left:.1f} min left, {pct_str}, "
-        f"{len(pending_ideas())} idea(s) pending")
+        f"{pending_count} idea(s) pending")
+    dd_emit_window(provider.name, minutes_left, percent,
+                   active.get("totalTokens"), pending_count)
     if percent is None:
         log(f"[{provider.name}] Cannot size the allotment; usage cap disabled.")
 
@@ -2085,6 +2201,30 @@ def cmd_notify_test() -> None:
         sys.exit(1)
 
 
+def cmd_datadog_test() -> None:
+    """Push a snapshot of the current metrics to Datadog to verify wiring."""
+    if not DATADOG_API_KEY:
+        print("DATADOG_API_KEY is not set; nothing to export. "
+              "Set DATADOG_API_KEY (and optionally DATADOG_SITE) to enable Datadog metrics.")
+        sys.exit(1)
+    print(f"Exporting metrics to Datadog (site={DATADOG_SITE}, "
+          f"prefix={DATADOG_METRIC_PREFIX})...")
+    # Report whatever the live Claude window shows, plus a sample run count, so a
+    # successful test puts every metric name on the dashboard at least once.
+    minutes_left, percent, active = get_window()
+    active_tokens = active.get("totalTokens") if isinstance(active, dict) else None
+    sent_window = dd_emit_window("claude", minutes_left, percent,
+                                 active_tokens, len(pending_ideas()))
+    sent_run = dd_emit_run("claude", "ok")
+    if sent_window or sent_run:
+        print("Test metrics submitted. Look for "
+              f"`{DATADOG_METRIC_PREFIX}.*` in Datadog Metrics Explorer "
+              "(may take ~1 min to appear).")
+    else:
+        print("No metrics were accepted (see log above). Check the API key/site.")
+        sys.exit(1)
+
+
 def cmd_run_one(provider_name: str = "claude") -> None:
     provider = provider_by_name(provider_name)
     idea = pop_idea()
@@ -2275,6 +2415,8 @@ def main() -> None:
         cmd_plan()
     elif cmd == "notify-test":
         cmd_notify_test()
+    elif cmd == "datadog-test":
+        cmd_datadog_test()
     elif cmd == "copilot-usage":
         cmd_copilot_usage()
     elif cmd == "discord":

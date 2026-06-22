@@ -1,0 +1,30 @@
+For the sim_digrading project: [UX] Visually flag injected failures inline — Annotate agent sections with injection labels.
+For the sim_digrading project: [New capability] Built-in MAST failure detector/scorer — LLM annotator scores against ground truth.
+For the sim_digrading project: [Performance] Short-circuit corrupted agents — Cap max_tokens for known failure modes.
+For the sim_digrading project: [Polish] Color-tag injection ground-truth report — Red/green with ✓/✗ glyphs.
+For the sim_digrading project: [Dev ergo] `--list-modes` flag — Print all MAST modes without opening source.
+For the sim_digrading project: [New capability] LLM-based failure detection evaluator — Score how outputs degrade with failures.
+For the sim_digrading project: [New capability] Batch mode — Run multiple scenarios and generate statistical reports.
+For the sim_digrading project: [Integration] Export to Jupyter notebooks — Generate analysis notebooks from runs.
+For the sim_digrading project: [Performance] GPU-accelerated parallel runs — Run multiple seeds in parallel on GPU.
+For the sim_digrading project: [Integration] HuggingFace datasets export — Export batch run results (injected mode, agent outputs, ground truth) as a HuggingFace dataset for public benchmarking.
+For the sim_digrading project: [Integration] Scenario preset library — Save and reuse named failure scenarios so the same injection patterns can be replayed across tasks.
+For the sim_digrading project: [Polish] Injection summary cards — Add compact cards that summarize which agents were degraded, by how much, and what the main observed effect was.
+For the sim_digrading project: [UX] Manual ground-truth editor — Allow editing of the recorded failure ground truth after a run to correct mistakes or adjust labels.
+For the sim_digrading project: [Robustness] Replay validation harness — Add a replay mode that reruns the same seed/input and asserts the observed outputs still match the archived run shape.
+For the sim_digrading project: [Dev ergo] `--dry-run` injection preview — Roll and print the planned per-agent injections for a given seed without invoking any LLMs, so you can inspect ground truth cheaply.
+For the sim_digrading project: [Polish] End-of-run summary line — Print a one-line tally like "2/3 agents degraded (FM-2.4, FM-3.1)" so the outcome is scannable without reading both banners.
+For the sim_digrading project: [Docs] Link each failure mode to its MAST paper section — Add the arXiv section/anchor reference next to each FM code in the output and README so readers can trace the source taxonomy.
+For the sim_digrading project: [UX] Side-by-side agent comparison — View clean vs degraded agent behavior.
+For the sim_digrading project: [Integration] MLflow integration — Log runs to MLflow for experiment tracking.
+For the sim_digrading project: [New capability] Failure recovery testing — Test agent recovery after transient failures.
+For the sim_digrading project: [Docs] MAST failure taxonomy guide — Document all failure types with examples.
+For the sim_digrading project: [Performance] Distributed run orchestration — Spread runs across multiple machines.
+For the sim_digrading project: [UX] Injection template editor — Let users compose reusable failure-injection templates in the UI.
+For the sim_digrading project: [Integration] Run comparison export — Export side-by-side results to markdown or CSV for reports.
+For the sim_digrading project: [Polish] Scenario tags — Tag scenarios by complexity, failure type, and target agent.
+For the sim_digrading project: [Performance] Reproducibility check — Re-run a scenario twice and warn when outputs diverge unexpectedly.
+For the sim_digrading project: [Docs] Failure matrix quick chart — Add a compact table showing which failure modes affect which agents.
+For the sim_digrading project: [Polish] Per-agent token budget bar — Render a small horizontal bar below each agent's output showing tokens used vs. the per-agent cap, so it's visually obvious when an agent is approaching its context limit.
+For the sim_digrading project: [Dev ergo] `--seed` flag shorthand — Accept `--seed last` as an alias for re-running the most recent seed value (stored in a `.last_seed` file), eliminating the need to copy-paste seed numbers between runs.
+For the sim_digrading project: [New capability] Adversarial pair generation — Add a `--adversarial` flag to `main.py` that automatically runs the same company twice: once with `failure_rate=0` (clean) and once with `failure_rate=1.0` (fully degraded), then writes a side-by-side diff of `research_notes`, `analysis`, and `recommendation` to `runs/<timestamp>-<company>-adversarial-diff.html` for instant contrast.
