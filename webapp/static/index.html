@@ -237,6 +237,10 @@
         <h3>Runs by project (top 12)</h3>
         <canvas id="chart-projects"></canvas>
       </div>
+      <div class="chart-wrap" style="grid-column: span 2">
+        <h3>Avg run duration by category (seconds) — proxy for token cost</h3>
+        <canvas id="chart-durations"></canvas>
+      </div>
     </div>
   </div>
 </main>
@@ -610,10 +614,54 @@ function renderAnalytics(d) {
   document.getElementById("chart-projects").style.maxHeight = "none";
 }
 
+function renderDurations(d) {
+  if (!d || !d.tags || !d.tags.length) return;
+  const C_DUR = "#9d7fe8";  // purple — distinct from ok/fail/project colors
+  // Sort by avg_seconds descending so costliest categories are at top
+  const order = d.tags.map((_, i) => i).sort((a, b) => d.avg_seconds[b] - d.avg_seconds[a]);
+  mkChart("chart-durations", {
+    type: "bar",
+    data: {
+      labels: order.map(i => d.tags[i]),
+      datasets: [{
+        label: "Avg seconds",
+        data: order.map(i => d.avg_seconds[i]),
+        backgroundColor: C_DUR,
+      }],
+    },
+    options: {
+      indexAxis: "y", responsive: true, maintainAspectRatio: false,
+      animation: false,
+      plugins: {
+        legend: {display: false},
+        tooltip: {
+          callbacks: {
+            label: ctx => {
+              const i = order[ctx.dataIndex];
+              const secs = d.avg_seconds[i];
+              const cnt = d.counts[i];
+              const mins = (secs / 60).toFixed(1);
+              return ` ${secs}s (~${mins} min) · ${cnt} run${cnt === 1 ? "" : "s"}`;
+            }
+          }
+        }
+      },
+      scales: {x: {beginAtZero: true, ticks: {callback: v => v + "s"}}},
+    },
+  });
+  const el = document.getElementById("chart-durations");
+  el.parentElement.style.height = `${Math.max(140, order.length * 28 + 40)}px`;
+  el.style.maxHeight = "none";
+}
+
 async function loadAnalytics() {
   try {
-    const d = await (await fetch("/api/analytics")).json();
+    const [d, dur] = await Promise.all([
+      fetch("/api/analytics").then(r => r.json()),
+      fetch("/api/analytics/durations").then(r => r.json()).catch(() => null),
+    ]);
     renderAnalytics(d);
+    if (dur) renderDurations(dur);
   } catch (e) {
     document.getElementById("analytics-stats").innerHTML =
       '<span style="color:var(--dim)">Analytics unavailable</span>';

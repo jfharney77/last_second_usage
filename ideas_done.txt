@@ -374,3 +374,8 @@
 2026-06-22 11:17 [ok] For the stock-agents project: [Dev ergo] `--help` usage examples — Flesh out the CLI help with concrete example invocations (provider, company) so first-time use needs no README trip. -> masterloop (sonnet)
 2026-06-22 11:18 [ok] For the sim_digrading project: [Integration] Scenario preset library — Save and reuse named failure scenarios so the same injection patterns can be replayed across tasks. -> masterloop (opus)
 2026-06-22 11:19 [ok] For the projects_landing project: [Polish] Project card animations — Smooth in/fade transitions on load. -> masterloop (sonnet)
+2026-06-22 11:19 [ok] For the last_second_usage project: [Dev ergo] `--dry-run` flag for `run` — Add a `--dry-run` flag that prints which idea would be executed and estimated token cost without actually invoking the agent, for safe pre-flight checks. -> masterloop (sonnet)
+2026-06-22 11:20 [ok] For the stock-agents project: [Docs] Ship a sample report.md — Commit one example generated report to the repo so users see the expected output shape before running. -> masterloop (sonnet)
+2026-06-22 11:23 [ok] For the sim_digrading project: [Polish] Injection summary cards — Add compact cards that summarize which agents were degraded, by how much, and what the main observed effect was. -> masterloop (sonnet)
+2026-06-22 11:23 [ok] For the projects_landing project: [New capability] Project milestone tracker — Set and track goals per project. -> masterloop (opus)
+2026-06-22 11:24 [ok] For the stock-agents project: [UX] Live market ticker overlay — Show current stock price during analysis. -> masterloop (sonnet)

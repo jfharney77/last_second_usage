@@ -2646,6 +2646,33 @@ def cmd_stats() -> None:
         bar = _bar(ok, t, width=10)
         print(f"    {proj:<25}  {ok:3d}/{t:3d}  {bar}  {r:.0f}%")
 
+    # Timeline — last 14 days
+    import datetime as _dt
+    from collections import defaultdict as _dd
+    daily_total: dict[str, int] = _dd(int)
+    daily_ok: dict[str, int] = _dd(int)
+    for e in entries:
+        day = e["ts"][:10]
+        daily_total[day] += 1
+        if e["status"] == "ok":
+            daily_ok[day] += 1
+    today = _dt.date.today()
+    days14 = [(today - _dt.timedelta(days=i)).isoformat() for i in range(13, -1, -1)]
+    max_t = max((daily_total.get(d, 0) for d in days14), default=1) or 1
+    print()
+    print(_c("  Completion timeline — last 14 days", "1"))
+    print(f"    {'Date':<12}  {'ok/total':>10}  Chart (each █ ≈ 1 run)")
+    for d in days14:
+        t = daily_total.get(d, 0)
+        ok = daily_ok.get(d, 0)
+        bar_len = max(0, min(20, round(t / max_t * 20))) if max_t else 0
+        ok_len = max(0, min(bar_len, round(ok / max_t * 20))) if max_t else 0
+        other_len = bar_len - ok_len
+        bar_str = _c("█" * ok_len, "32") + _c("░" * other_len, "33")
+        suffix = " ◀ today" if d == today.isoformat() else ""
+        lbl = _c(d, "1") if d == today.isoformat() else d
+        print(f"    {lbl:<12}  {ok:3d}/{t:<5d}  {bar_str}{_c(suffix, '33')}")
+
 
 def build_archive_index() -> list[dict]:
     """Enrich ideas_done.txt entries into searchable run records keyed by

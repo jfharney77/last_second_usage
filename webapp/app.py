@@ -8,8 +8,10 @@ the source of truth.
 Run:  python3 webapp/app.py   (serves on http://localhost:8400)
 """
 
+import collections
 import datetime as dt
 import difflib
+import json
 import os
 import re
 import sys
@@ -326,6 +328,80 @@ def get_analytics():
                 for w in weeks
             ],
         },
+    }
+
+
+_LOG_START_RE = re.compile(
+    r'^\[(\d{2}:\d{2}:\d{2})\] #(\d+) \[[^\]]+\] START: (.+)$'
+)
+_LOG_COMMITTED_RE = re.compile(
+    r'^\[(\d{2}:\d{2}:\d{2})\] #(\d+) committed \(\w[^,]*, (\d+)s\)$'
+)
+_LOG_TAG_RE = re.compile(r'\[([A-Za-z][A-Za-z\s/]+?)\]')
+
+
+def parse_log_durations() -> dict[str, dict]:
+    """Scan runs/*.log to extract per-tag average run durations (seconds).
+
+    Each log file pairs '#N START: <idea>' lines with '#N committed (ok, Ns)'
+    lines.  Duration is only recorded for committed runs (any status) so
+    failed/timeout entries are included — they still consumed real quota time.
+    Returns {tag: {avg_seconds, count, total_seconds}}.
+    """
+    tag_times: dict[str, list[int]] = collections.defaultdict(list)
+
+    if not RUNS_DIR.exists():
+        return {}
+
+    for log_file in sorted(RUNS_DIR.glob("*.log")):
+        try:
+            lines = log_file.read_text(errors="replace").splitlines()
+        except OSError:
+            continue
+
+        ideas: dict[str, str] = {}
+        for line in lines:
+            m = _LOG_START_RE.match(line.strip())
+            if m:
+                ideas[m.group(2)] = m.group(3)
+
+        for line in lines:
+            m = _LOG_COMMITTED_RE.match(line.strip())
+            if m:
+                num, secs_str = m.group(2), m.group(3)
+                idea = ideas.get(num, "")
+                if not idea:
+                    continue
+                secs = int(secs_str)
+                tm = _LOG_TAG_RE.search(idea)
+                tag = tm.group(1).strip() if tm else "untagged"
+                tag_times[tag].append(secs)
+
+    result: dict[str, dict] = {}
+    for tag, times in tag_times.items():
+        result[tag] = {
+            "avg_seconds": round(sum(times) / len(times)),
+            "count": len(times),
+            "total_seconds": sum(times),
+        }
+    return result
+
+
+@app.get("/api/analytics/durations")
+def get_analytics_durations():
+    """Per-tag average run duration from log files — proxy for token cost.
+
+    Longer runs burn more tokens; grouping by [Tag] shows which categories
+    tend to be expensive vs quick.  Only covers ideas recorded in *.log files
+    (batch / masterloop runs); single-idea runs without a batch log are not
+    represented.
+    """
+    raw = parse_log_durations()
+    items = sorted(raw.items(), key=lambda x: -x[1]["count"])[:14]
+    return {
+        "tags": [t for t, _ in items],
+        "avg_seconds": [v["avg_seconds"] for _, v in items],
+        "counts": [v["count"] for _, v in items],
     }
 
 

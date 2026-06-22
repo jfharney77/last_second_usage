@@ -1,5 +1,72 @@
 # Improvements
 
+## [New capability] Ideas analytics dashboard — per-project, per-tag, and timeline views
+
+### What was built
+
+Three complementary additions that let operators see where effort is going.
+
+**`cmd_stats()` — ASCII timeline (`last_second.py`)**
+
+`python3 last_second.py stats` now prints a fourth section after the existing
+status/category/project tables:
+
+- **Completion timeline — last 14 days** — a per-day row showing `ok/total`
+  counts and a Unicode spark-bar (green `█` for ok, amber `░` for other
+  statuses), scaled so the busiest day fills 20 columns.  Today's row is bold.
+
+**`GET /api/analytics/durations` — run-duration endpoint (`webapp/app.py`)**
+
+New endpoint that scans all `runs/*.log` files and extracts per-idea run
+durations from the `#N committed (status, Ns)` lines paired against the
+matching `#N START: <idea>` lines.  Results are grouped by the `[Tag]` category
+in the idea text and returned as:
+
+```json
+{
+  "tags": ["Polish", "Integration", …],
+  "avg_seconds": [214, 318, …],
+  "counts": [42, 28, …]
+}
+```
+
+Because actual token counts are not persisted, run duration is used as a proxy
+for token cost — longer runs burn proportionally more tokens.  The endpoint
+covers ideas from batch/masterloop log files; single-idea runs without a batch
+log are not represented.
+
+Two supporting helpers were also added to `webapp/app.py`:
+
+- `parse_log_durations()` — pure function; scans `runs/*.log`, returns
+  `{tag: {avg_seconds, count, total_seconds}}`.
+- `_LOG_START_RE` / `_LOG_COMMITTED_RE` — module-level compiled regexes so
+  repeated analytics calls don't re-compile.
+
+Also fixed a missing `import json` at the top of `webapp/app.py` (used by the
+existing `_load_notes()` but previously not imported).
+
+**"Avg run duration by category" chart (`webapp/static/index.html`)**
+
+A new horizontal bar chart is appended to the Historical analytics panel
+beneath the existing "Runs by project" chart.  Categories are sorted
+longest-first so the most expensive tags are at the top.  Tooltip shows
+`Ns (~N.N min) · N runs` per bar.  Rendered with the same Chart.js setup as
+the other analytics charts and gracefully skipped if the `/api/analytics/durations`
+endpoint returns no data.
+
+### What remains
+
+- **Actual token counts**: `ccusage` exposes per-block totals but not
+  per-idea totals.  Persisting `input_tokens + output_tokens` into a sidecar
+  file at `run_idea()` time (e.g. `token_usage.json` in the run dir) would
+  replace the duration proxy with real cost data.
+- **Single-idea runs**: ideas run via plain `run-one` (without a batch log)
+  are not included in the duration chart because there is no `*.log` file that
+  pairs START/committed lines.  Adding the same `#1 START: …` / `#1 committed`
+  pattern to `run_idea()` output would fill this gap.
+
+---
+
 ## `--dry-run` flag for `run-one` [Dev ergo]
 
 Added a `--dry-run` flag to `run-one` for safe pre-flight checks before spending
