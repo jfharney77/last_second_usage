@@ -835,6 +835,114 @@ def test_cmd_stats_success_rate_calculation(monkeypatch, tmp_path, capsys):
     assert "75" in out  # 75% success rate
 
 
+# ---------- run archive search ----------
+
+_ARCHIVE_DONE = [
+    "2026-06-12 01:18 [ok] For the last_second_usage project: [UX] Idea ranking -> 20260612-011626-idea-ranking",
+    "2026-06-13 09:40 [exit-1] For the stock-agents project: [Polish] Confidence gauge -> 20260613-094000-confidence-gauge",
+    "2026-06-14 02:24 [ok] For the last_second_usage project: [Integration] Discord bot -> 20260614-022400-discord-bot",
+    "2026-07-01 12:00 [timeout-gaveup] For the triptris project: [New capability] Weather alerts -> 20260701-120000-weather-alerts",
+]
+
+
+def _archive_index(monkeypatch, tmp_path, lines=None):
+    done = tmp_path / "ideas_done.txt"
+    _write_done(done, lines if lines is not None else _ARCHIVE_DONE)
+    monkeypatch.setattr(ls, "DONE_FILE", done)
+    # Point RUNS_DIR somewhere with no run dirs so "exists" is deterministically False.
+    monkeypatch.setattr(ls, "RUNS_DIR", tmp_path / "runs")
+    return ls.build_archive_index()
+
+
+def test_build_archive_index_enriches_records(monkeypatch, tmp_path):
+    records = _archive_index(monkeypatch, tmp_path)
+    assert len(records) == 4
+    r = records[0]
+    assert r["date"] == "2026-06-12"
+    assert r["project"] == "last_second_usage"
+    assert r["tag"] == "UX"
+    assert r["slug"] == "idea-ranking"      # date/time prefix stripped from run dir
+    assert r["status"] == "ok"
+    assert r["exists"] is False             # no run dir on disk
+
+
+def test_search_archive_by_project(monkeypatch, tmp_path):
+    records = _archive_index(monkeypatch, tmp_path)
+    hits = ls.search_archive(records, project="last_second")
+    assert len(hits) == 2
+    assert {h["project"] for h in hits} == {"last_second_usage"}
+
+
+def test_search_archive_by_date_prefix(monkeypatch, tmp_path):
+    records = _archive_index(monkeypatch, tmp_path)
+    assert len(ls.search_archive(records, date="2026-06")) == 3   # whole month
+    assert len(ls.search_archive(records, date="2026-06-14")) == 1  # one day
+    assert len(ls.search_archive(records, date="2026-07")) == 1
+
+
+def test_search_archive_by_slug_and_status(monkeypatch, tmp_path):
+    records = _archive_index(monkeypatch, tmp_path)
+    assert len(ls.search_archive(records, slug="discord")) == 1
+    assert len(ls.search_archive(records, status="timeout")) == 1   # prefix match
+    assert len(ls.search_archive(records, status="ok")) == 2
+
+
+def test_search_archive_free_text_and_combined(monkeypatch, tmp_path):
+    records = _archive_index(monkeypatch, tmp_path)
+    # Free text matches across idea/slug/project.
+    assert len(ls.search_archive(records, text="weather")) == 1
+    # Combined filters AND together.
+    combined = ls.search_archive(records, project="last_second_usage", status="ok")
+    assert len(combined) == 2
+    none = ls.search_archive(records, project="stock-agents", status="ok")
+    assert none == []
+
+
+def test_cmd_archive_filters_and_newest_first(monkeypatch, tmp_path, capsys):
+    _archive_index(monkeypatch, tmp_path)
+    monkeypatch.setattr(ls.sys, "argv", ["prog", "archive", "--project", "last_second_usage"])
+    ls.cmd_archive()
+    out = capsys.readouterr().out
+    assert "2 matches" in out
+    # Newest-first ordering: the 06-14 run is printed before the 06-12 run.
+    assert out.index("2026-06-14") < out.index("2026-06-12")
+
+
+def test_cmd_archive_no_match(monkeypatch, tmp_path, capsys):
+    _archive_index(monkeypatch, tmp_path)
+    monkeypatch.setattr(ls.sys, "argv", ["prog", "archive", "--project", "nonexistent"])
+    ls.cmd_archive()
+    assert "No runs match" in capsys.readouterr().out
+
+
+def test_cmd_archive_empty_archive(monkeypatch, tmp_path, capsys):
+    monkeypatch.setattr(ls, "DONE_FILE", tmp_path / "ideas_done.txt")
+    monkeypatch.setattr(ls, "RUNS_DIR", tmp_path / "runs")
+    monkeypatch.setattr(ls.sys, "argv", ["prog", "archive"])
+    ls.cmd_archive()
+    assert "No historical runs" in capsys.readouterr().out
+
+
+def test_cmd_archive_json_output(monkeypatch, tmp_path, capsys):
+    _archive_index(monkeypatch, tmp_path)
+    monkeypatch.setattr(ls.sys, "argv",
+                        ["prog", "archive", "--status", "ok", "--json"])
+    ls.cmd_archive()
+    out = capsys.readouterr().out
+    data = json.loads(out)
+    assert len(data) == 2
+    assert all(r["status"] == "ok" for r in data)
+
+
+def test_cmd_archive_limit(monkeypatch, tmp_path, capsys):
+    _archive_index(monkeypatch, tmp_path)
+    monkeypatch.setattr(ls.sys, "argv", ["prog", "archive", "--limit", "1"])
+    ls.cmd_archive()
+    out = capsys.readouterr().out
+    assert "showing 1" in out
+    assert "more" in out  # truncation hint
+
+
 # ---------- Discord control bot ----------
 
 def test_discord_help_lists_commands():

@@ -32,7 +32,32 @@ python3 last_second.py copilot-usage     # validate/explain the Copilot usage so
 python3 last_second.py notify-test       # send a test webhook/Slack/Discord notification
 python3 last_second.py discord           # run the Discord control bot (commands from a channel)
 python3 last_second.py presets list      # manage saved queue presets (see below)
+python3 last_second.py stats             # historical run analytics (success rate, categories)
+python3 last_second.py archive <query>   # search historical runs by project, slug, date (see below)
 ```
+
+## Run archive search
+
+Every finished run is logged to `ideas_done.txt` and its outputs land in a
+`runs/<date>-<time>-<slug>/` directory. The `archive` command makes that history
+searchable — keyed by **project**, **idea slug**, and **date** — so you can find
+"that triptris run from last week" without grepping by hand.
+
+```bash
+python3 last_second.py archive weather                 # free-text over idea/slug/project
+python3 last_second.py archive --project last_second_usage
+python3 last_second.py archive --slug discord          # match the run-dir slug
+python3 last_second.py archive --date 2026-06          # a whole month (prefix match)
+python3 last_second.py archive --date 2026-06-14       # a single day
+python3 last_second.py archive --status timeout        # status prefix (ok/exit/timeout/limit)
+python3 last_second.py archive --project triptris --status ok   # filters AND together
+python3 last_second.py archive --all                   # show every match (default limit 20)
+python3 last_second.py archive --status ok --json      # machine-readable records for scripting
+```
+
+Results are newest-first. Each match shows its date, status, project, and slug,
+followed by the full idea text; runs whose `runs/` directory has since been
+deleted are flagged `(run dir gone)`.
 
 ## Saved run presets
 

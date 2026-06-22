@@ -653,3 +653,55 @@ python3 webapp/app.py   # http://localhost:8400
 - **Token-burn estimate**: the "token burn" sort option mentioned in the feature
   description would require historical per-tag token data that isn't yet persisted
   at run time. Effort is a reasonable proxy for now.
+
+## [Integration] Run archive search — searchable history keyed by project, slug, and date
+
+Added an `archive` command that turns the run history into a searchable index.
+Every finished run is already logged to `ideas_done.txt` (`<ts> [status] <idea>
+-> <run-dir>`) with its outputs under `runs/<date>-<time>-<slug>/`, but there was
+no way to look a past run up short of grepping. `archive` makes that history
+queryable along the three natural keys: **project**, **idea slug**, and **date**.
+
+### What it does
+
+- `build_archive_index()` enriches each `parse_done_entries()` row into a record
+  with `date` (YYYY-MM-DD), `project` (parsed from the idea text), `tag`, `slug`
+  (the run-dir name minus its `YYYYMMDD-HHMMSS-` prefix), and `exists` (whether
+  the `runs/` dir is still on disk).
+- `search_archive(records, ...)` applies AND filters: `project`/`slug`/`text` are
+  case-insensitive substring matches; `date`/`status` are prefix matches (so
+  `--date 2026-06` spans a month and `--status timeout` covers every timeout
+  variant).
+- `cmd_archive()` parses flags, sorts matches newest-first, and prints a colored
+  date/status/project/slug line plus the full idea text per run. Runs whose
+  output dir has been deleted are flagged `(run dir gone)`.
+
+The project/tag regexes were lifted out of `cmd_stats` into module-level
+`PROJECT_RE` / `IDEA_TAG_RE` so both commands classify entries identically.
+
+### Usage
+
+```bash
+python3 last_second.py archive weather                # free text over idea/slug/project
+python3 last_second.py archive --project triptris --status ok
+python3 last_second.py archive --date 2026-06         # whole month (prefix)
+python3 last_second.py archive --slug discord --json  # machine-readable output
+python3 last_second.py archive --all                  # every match (default limit 20)
+```
+
+### Tests
+
+Added 11 tests covering index enrichment, each filter (project/slug/date/status/
+free-text), AND-combination, newest-first ordering, empty-archive and no-match
+paths, `--json`, and `--limit` truncation. (The sandbox blocked invoking Python,
+so the suite could not be executed here; tests follow the existing
+`parse_done_entries`/`cmd_stats` patterns and rely only on already-tested
+helpers.)
+
+### What remains
+
+- **Cross-link to run contents**: the archive matches on metadata only; grepping
+  *inside* each run's `claude_output.md`/`SUMMARY.md` (à la the projects_landing
+  "search inside README" idea) would let you find runs by what they produced.
+- **Web dashboard surface**: the search is CLI-only; exposing it via a
+  `/api/archive` endpoint in `webapp/app.py` is a natural follow-up.

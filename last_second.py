@@ -25,6 +25,7 @@ Commands:
     presets <sub>     Save/re-load favorite queue combinations (see below).
     generate          Generate ideas now if the queue is low (normally auto-runs during check).
     stats             Print historical run analytics (success rate, category breakdown).
+    archive [query]   Search historical runs by project, idea slug, and date (see below).
     pause               Pause the queue; check/watch skip processing until resumed.
     resume              Resume the queue after a pause.
     notify-test         Send a test webhook/Slack/Discord notification (verify WEBHOOK_URL).
@@ -40,6 +41,16 @@ Saved run presets (the `presets` command):
     presets delete NAME       Remove a preset.
   Presets are stored in .run_presets.json so a favorite combination of ideas
   can be re-run later without rebuilding the queue by hand.
+
+Run archive search (the `archive` command):
+    archive QUERY ...            Free-text search over the idea, slug, and project.
+    archive --project NAME       Only runs for a project (substring match).
+    archive --slug TEXT          Only runs whose run-dir slug contains TEXT.
+    archive --date PREFIX        Only runs on a date prefix (e.g. 2026-06 or 2026-06-12).
+    archive --status PREFIX      Only runs with a status prefix (ok, exit, timeout, limit).
+    archive ... --limit N|--all  Cap (default 20) or show every match.
+    archive ... --json           Emit matching records as JSON for scripting.
+  Filters combine (AND) and read from ideas_done.txt; results are newest-first.
 
 Trigger conditions (env-overridable):
     THRESHOLD_MINUTES  default 45   - minutes left in the block to activate
@@ -1707,6 +1718,11 @@ def cmd_watch() -> None:
         time.sleep(CHECK_INTERVAL)
 
 
+# Pulled out of cmd_stats so the archive search can classify entries the same way.
+PROJECT_RE = re.compile(r"[Ff]or the (\S+) project")
+IDEA_TAG_RE = re.compile(r"\[([A-Za-z][A-Za-z\s/]+?)\]")
+
+
 def parse_done_entries() -> list[dict]:
     """Return all parsed entries from ideas_done.txt as dicts with ts/status/idea/dir."""
     if not DONE_FILE.exists():
@@ -1736,8 +1752,8 @@ def cmd_stats() -> None:
     cat_ok: dict[str, int] = Counter()
     proj_total: dict[str, int] = Counter()
     proj_ok: dict[str, int] = Counter()
-    tag_re = re.compile(r"\[([A-Za-z][A-Za-z\s/]+?)\]")
-    proj_re = re.compile(r"[Ff]or the (\S+) project")
+    tag_re = IDEA_TAG_RE
+    proj_re = PROJECT_RE
 
     for e in entries:
         s = e["status"]
@@ -1787,6 +1803,146 @@ def cmd_stats() -> None:
         r = ok / t * 100 if t else 0.0
         bar = _bar(ok, t, width=10)
         print(f"    {proj:<25}  {ok:3d}/{t:3d}  {bar}  {r:.0f}%")
+
+
+def build_archive_index() -> list[dict]:
+    """Enrich ideas_done.txt entries into searchable run records keyed by
+    project, idea slug, and date.
+
+    Each record carries the raw fields plus: date (YYYY-MM-DD), project, tag,
+    slug (taken from the run-dir name), and whether the run dir still exists on
+    disk. The run-dir name is "YYYYMMDD-HHMMSS-slug[-N]", so the slug is the
+    remainder after the date/time prefix."""
+    records = []
+    for e in parse_done_entries():
+        idea, dir_name = e["idea"], e["dir"]
+        m = PROJECT_RE.search(idea)
+        project = m.group(1) if m else "misc"
+        m2 = IDEA_TAG_RE.search(idea)
+        tag = m2.group(1).strip() if m2 else "untagged"
+        parts = dir_name.split("-", 2)
+        slug = parts[2] if len(parts) == 3 else dir_name
+        records.append({
+            "ts": e["ts"],
+            "date": e["ts"][:10],
+            "status": e["status"],
+            "idea": idea,
+            "project": project,
+            "tag": tag,
+            "dir": dir_name,
+            "slug": slug,
+            "exists": (RUNS_DIR / dir_name).is_dir(),
+        })
+    return records
+
+
+def search_archive(records: list[dict], *, project: "str | None" = None,
+                   slug: "str | None" = None, date: "str | None" = None,
+                   status: "str | None" = None, text: "str | None" = None) -> list[dict]:
+    """Filter archive records. project/slug/text are case-insensitive substring
+    matches; date and status are case-insensitive prefix matches (so date="2026-06"
+    matches a whole month and status="timeout" matches every timeout variant)."""
+    def match(r: dict) -> bool:
+        if project and project.lower() not in r["project"].lower():
+            return False
+        if slug and slug.lower() not in r["slug"].lower():
+            return False
+        if date and not r["date"].startswith(date):
+            return False
+        if status and not r["status"].lower().startswith(status.lower()):
+            return False
+        if text:
+            hay = f"{r['idea']} {r['slug']} {r['project']}".lower()
+            if text.lower() not in hay:
+                return False
+        return True
+    return [r for r in records if match(r)]
+
+
+_ARCHIVE_USAGE = (
+    "Usage: archive [QUERY ...] [--project NAME] [--slug TEXT] [--date PREFIX]\n"
+    "               [--status PREFIX] [--limit N | --all] [--json]\n"
+    "  Search historical runs (from ideas_done.txt) keyed by project, idea slug,\n"
+    "  and date. QUERY is free text matched against the idea, slug, and project.\n"
+    "  --date takes a prefix, e.g. 2026-06 (a month) or 2026-06-12 (a day).\n"
+    "  --status takes a prefix, e.g. ok, exit, timeout, limit.\n"
+    "  Results are newest-first; default limit is 20 (--all shows everything)."
+)
+
+
+def cmd_archive() -> None:
+    """Search the archive of historical runs by project, idea slug, and date."""
+    args = sys.argv[2:]
+    if args and args[0] in ("-h", "--help"):
+        print(_ARCHIVE_USAGE)
+        return
+
+    filt: dict[str, "str | None"] = {"project": None, "slug": None,
+                                     "date": None, "status": None}
+    as_json = False
+    limit = 20
+    query_parts: list[str] = []
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a in ("--project", "--slug", "--date", "--status"):
+            i += 1
+            if i >= len(args):
+                print(f"{a}: a value is required.\n{_ARCHIVE_USAGE}")
+                sys.exit(2)
+            filt[a[2:]] = args[i]
+        elif a == "--limit":
+            i += 1
+            if i >= len(args) or not args[i].isdigit():
+                print(f"--limit: a non-negative number is required.\n{_ARCHIVE_USAGE}")
+                sys.exit(2)
+            limit = int(args[i])
+        elif a == "--all":
+            limit = 0
+        elif a == "--json":
+            as_json = True
+        elif a.startswith("--"):
+            print(f"Unknown option: {a}\n{_ARCHIVE_USAGE}")
+            sys.exit(2)
+        else:
+            query_parts.append(a)
+        i += 1
+
+    text = " ".join(query_parts) or None
+    records = build_archive_index()
+    results = search_archive(records, text=text, **filt)
+    results.sort(key=lambda r: r["ts"], reverse=True)
+    shown = results if limit == 0 else results[:limit]
+
+    if as_json:
+        print(json.dumps(shown, indent=2))
+        return
+
+    if not records:
+        print("No historical runs found in ideas_done.txt.")
+        return
+    if not results:
+        print("No runs match the given filters.")
+        return
+
+    total = len(results)
+    header = f"Run archive — {total} match" + ("" if total == 1 else "es")
+    if len(shown) < total:
+        header += f", showing {len(shown)}"
+    print(_c(header, "1"))
+    print()
+    for r in shown:
+        code = ("32" if r["status"] == "ok"
+                else "31" if r["status"].startswith(("exit-", "timeout-gaveup"))
+                else "33")
+        missing = "" if r["exists"] else _c(" (run dir gone)", "2")
+        print(f"  {_c(r['date'], '36')}  {_c(r['status'], code):<22} "
+              f"{_c(r['project'], '1')}  {r['slug']}{missing}")
+        print(f"      {r['idea']}")
+    if len(shown) < total:
+        print()
+        print(_c(f"  … {total - len(shown)} more. Narrow with filters "
+                 "or raise --limit (or --all).", "2"))
 
 
 def cmd_notify_test() -> None:
@@ -1995,6 +2151,8 @@ def main() -> None:
         cmd_generate()
     elif cmd == "stats":
         cmd_stats()
+    elif cmd == "archive":
+        cmd_archive()
     elif cmd == "plan":
         cmd_plan()
     elif cmd == "notify-test":
