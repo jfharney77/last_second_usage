@@ -1097,3 +1097,82 @@ Added 6 tests (after the existing `run_idea` / fallback tests):
   `<asciinema-player>` web component to play the cast in-browser without leaving
   the dashboard.
 
+
+
+## [Robustness] Input validation framework — Pre-check idea inputs before execution
+
+Each idea pulled from the queue is now pre-checked by a small, extensible
+validation framework *before* it is handed to a provider, so an obviously
+unrunnable queue entry no longer burns a quota window on a run that can't
+succeed. Enforcement lives at the single execution chokepoint (`run_idea`), so
+both `check`/`watch` and `run-one` benefit, and a new offline `validate` command
+audits the whole queue without running anything.
+
+### The framework (`last_second.py`)
+
+- **`validate_idea(idea) -> ValidationResult`** runs every registered validator
+  and collects blocking **errors** and non-blocking **warnings**, each prefixed
+  with the rule name. `ValidationResult.ok` / `bool(result)` is true iff there
+  are no errors.
+- **Validators are pluggable.** Each is a pure `_v_*(idea) -> str | None`
+  function (message on failure, `None` on pass) registered in `_IDEA_VALIDATORS`
+  as `(name, severity, fn)`. Adding a rule is a one-line append; nothing else
+  changes. A validator that itself raises is downgraded to a warning so a bug in
+  a check can never wedge the queue.
+- **Built-in rules:**
+
+  | Rule | Severity | Rejects |
+  |---|---|---|
+  | `nonempty` | error | empty / whitespace-only entries |
+  | `min_length` | error | shorter than `IDEA_MIN_LENGTH` (default 10) |
+  | `max_length` | error | longer than `IDEA_MAX_LENGTH` (default 2000) — a pasted blob |
+  | `control_chars` | error | control / non-printable chars (copy-paste artifacts) |
+  | `has_letters` | error | no alphabetic characters at all |
+  | `placeholder` | error | unfilled `<placeholder>` / `{{placeholder}}` template markers |
+  | `todo_marker` | warning | a bare TODO/FIXME/TBD/XXX (legitimate ideas mention these, so warn only) |
+
+### Enforcement (`run_idea`)
+
+When `VALIDATE_IDEAS` is on (the default), an idea with any blocking error is
+logged, recorded as **`invalid`** in `ideas_done.txt`, and **dropped** — its
+retry state is cleared so it is never re-run, and no run directory is created
+(the done-log/notifier only read `run_dir.name`, so a `(rejected)` sentinel
+path keeps those paths unchanged). Warnings are logged but the run proceeds.
+A fallback re-run skips validation since the text already passed on the primary
+attempt. `VALIDATE_IDEAS=0` disables enforcement entirely.
+
+### New `validate` command
+
+`python last_second.py validate` pre-checks every pending idea and prints a
+per-idea OK/WARN/ERROR report plus a summary, runs nothing, and exits non-zero
+if any idea would be rejected — handy as a pre-commit / CI gate on `ideas.txt`.
+
+### Config (env-overridable)
+
+- `VALIDATE_IDEAS` (default 1) — disable run-time enforcement with 0.
+- `IDEA_MIN_LENGTH` (default 10), `IDEA_MAX_LENGTH` (default 2000).
+
+### Tests (`test_last_second.py`)
+
+Added a validation section: `validate_idea` acceptance, a parametrized table of
+rejected inputs (empty, too-short, too-long, no-letters, both placeholder
+styles, control chars), the TODO warn-but-pass case, env-driven length tuning,
+the validator-crash-downgrades-to-warning safety net, `run_idea` dropping an
+invalid idea without invoking the provider (and not requeueing it),
+`VALIDATE_IDEAS=0` letting it run anyway, and `cmd_validate`'s exit status.
+
+### Verification note
+
+Command execution (python/pytest) was not permitted in this session, so the
+added and existing tests were **not** run here. The change is additive and
+guarded (`VALIDATE_IDEAS` defaults on but only acts on genuinely malformed
+entries; existing behavior for well-formed ideas is unchanged), and was
+reviewed by hand. Run `pytest -q` to confirm.
+
+### What remains
+
+- **Semantic / duplicate checks**: rules here are structural. A future validator
+  could warn when an idea duplicates one already in `completed_ideas()`, or score
+  vagueness, but those are advisory (warning) rather than blocking by nature.
+- **Plan integration**: `plan`/`cmd_plan` could surface a "would be rejected"
+  marker inline alongside the dry-run, reusing `validate_idea`.

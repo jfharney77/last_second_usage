@@ -17,6 +17,8 @@ and one dashboard. See the Copilot env vars below.
 Commands:
     status            Window status for every provider + pending ideas.
     plan              Dry-run: preview which ideas would run now, run nothing.
+    validate          Pre-check every pending idea with the input-validation
+                      framework; report errors/warnings, run nothing.
     check             Single check; processes ideas while conditions hold.
     watch             Loop forever, running a check every CHECK_INTERVAL seconds.
     run-one [prov]    Process the next idea now, ignoring conditions (testing).
@@ -64,6 +66,15 @@ Trigger conditions (env-overridable):
                                       concurrently per check (1 = sequential)
     CHECK_INTERVAL     default 60   - watch-mode polling interval (seconds)
     CLAUDE_FLAGS       default "--permission-mode acceptEdits"
+
+Idea input validation (pre-checks an idea before it is executed):
+    VALIDATE_IDEAS     default 1    - 0 disables run-time enforcement entirely.
+                                      When on, an idea that fails a blocking
+                                      check is recorded "invalid" and dropped
+                                      (never retried) instead of spending quota.
+    IDEA_MIN_LENGTH    default 10   - reject ideas shorter than this many chars.
+    IDEA_MAX_LENGTH    default 2000 - reject ideas longer than this many chars.
+  The `validate` command pre-checks the whole queue offline without running.
 
 Smart retry with exponential backoff:
     A failed idea is re-queued at the bottom but held out of rotation for an
@@ -208,6 +219,15 @@ RETRY_BACKOFF_MAX = float(os.getenv("RETRY_BACKOFF_MAX", "3600"))    # cap on a 
 RETRY_BACKOFF_JITTER = float(os.getenv("RETRY_BACKOFF_JITTER", "0.1"))  # +/- fraction of jitter
 REFILL_MINUTES = float(os.getenv("REFILL_MINUTES", "60"))  # auto-pull a suggestion when idle queue & <= this many min left
 CHECK_INTERVAL = int(os.getenv("CHECK_INTERVAL", "60"))
+# Idea input validation. Each idea is pre-checked before it is handed to a
+# provider so an obviously-unrunnable queue entry (empty, a stray template
+# placeholder, control characters, or absurd lengths) is rejected up front
+# rather than burning a quota window on a run that can't succeed. Enforcement
+# happens at the single execution chokepoint (run_idea); set VALIDATE_IDEAS=0
+# to disable it. The `validate` command pre-checks the whole queue offline.
+VALIDATE_IDEAS = os.getenv("VALIDATE_IDEAS", "1").strip().lower() not in ("0", "", "false", "no")
+IDEA_MIN_LENGTH = int(os.getenv("IDEA_MIN_LENGTH", "10"))   # shorter is unlikely to be actionable
+IDEA_MAX_LENGTH = int(os.getenv("IDEA_MAX_LENGTH", "2000"))  # guards against a pasted blob/whole file
 # How long an auto-derived TOKEN_LIMIT (the peak of completed blocks) may be
 # reused before recomputing it across the full ccusage history. The peak is
 # monotonic and only nudges up when a fresh block exceeds the prior record, so
@@ -972,6 +992,116 @@ def pop_ready_idea(now: "dt.datetime | None" = None) -> "str | None":
             IDEAS_FILE.write_text("\n".join(lines) + ("\n" if lines else ""))
             return stripped
         return None
+
+
+# ---------- input validation framework ----------
+# A small, extensible set of pre-flight checks run against an idea string before
+# it is executed. Each validator is a pure function taking the idea text and
+# returning an error message (str) when the check fails, or None when it passes;
+# validators are registered with a severity. "error" blocks the run (the idea is
+# recorded "invalid" and dropped, never retried); "warning" is logged but the
+# run still proceeds. Add a new rule by writing a `_v_*` function and listing it
+# in _IDEA_VALIDATORS — nothing else needs to change.
+
+# A run never actually happens for a rejected idea, so there is no run directory.
+# The done-log / notifier only ever read run_dir.name, so a sentinel path keeps
+# those code paths unchanged.
+_VALIDATION_RUNDIR = BASE_DIR / "(rejected)"
+
+
+@dataclass
+class ValidationResult:
+    """Outcome of validating one idea: any blocking errors and non-blocking
+    warnings, each already prefixed with the rule name that produced it."""
+    idea: str
+    errors: list[str]
+    warnings: list[str]
+
+    @property
+    def ok(self) -> bool:
+        return not self.errors
+
+    def __bool__(self) -> bool:
+        return self.ok
+
+
+def _v_nonempty(idea: str) -> "str | None":
+    return "empty or whitespace-only" if not idea.strip() else None
+
+
+def _v_min_length(idea: str) -> "str | None":
+    n = len(idea.strip())
+    if 0 < n < IDEA_MIN_LENGTH:
+        return f"too short ({n} chars < IDEA_MIN_LENGTH={IDEA_MIN_LENGTH})"
+    return None
+
+
+def _v_max_length(idea: str) -> "str | None":
+    n = len(idea)
+    if n > IDEA_MAX_LENGTH:
+        return f"too long ({n} chars > IDEA_MAX_LENGTH={IDEA_MAX_LENGTH})"
+    return None
+
+
+def _v_control_chars(idea: str) -> "str | None":
+    # Queue entries are single stripped lines; any control char (besides a tab)
+    # is almost certainly a copy-paste artifact or an encoding mishap.
+    bad = sorted({c for c in idea if ord(c) < 32 and c != "\t"} |
+                 {c for c in idea if ord(c) == 0x7F})
+    if bad:
+        shown = ", ".join(f"0x{ord(c):02x}" for c in bad)
+        return f"contains control/non-printable characters ({shown})"
+    return None
+
+
+def _v_has_letters(idea: str) -> "str | None":
+    return None if any(c.isalpha() for c in idea) else "no alphabetic characters"
+
+
+def _v_placeholder(idea: str) -> "str | None":
+    # An unfilled template marker means the idea text is incomplete and would
+    # send a literal "<thing>"/"{{thing}}" to the model.
+    if re.search(r"<[A-Za-z][A-Za-z0-9 _/.-]{0,60}>", idea):
+        return "contains an unfilled <placeholder>"
+    if re.search(r"\{\{.*?\}\}", idea):
+        return "contains an unfilled {{placeholder}}"
+    return None
+
+
+def _v_todo_marker(idea: str) -> "str | None":
+    # A bare TODO/FIXME/TBD/XXX is a hint the entry is a note, not a real idea —
+    # but plenty of legitimate ideas mention them, so only warn.
+    m = re.search(r"\b(TODO|FIXME|TBD|XXX)\b", idea)
+    return f"mentions a '{m.group(1)}' marker" if m else None
+
+
+# (name, severity, fn). Order here is the order issues are reported.
+_IDEA_VALIDATORS = [
+    ("nonempty", "error", _v_nonempty),
+    ("min_length", "error", _v_min_length),
+    ("max_length", "error", _v_max_length),
+    ("control_chars", "error", _v_control_chars),
+    ("has_letters", "error", _v_has_letters),
+    ("placeholder", "error", _v_placeholder),
+    ("todo_marker", "warning", _v_todo_marker),
+]
+
+
+def validate_idea(idea: str) -> ValidationResult:
+    """Run every registered validator against `idea`, collecting blocking errors
+    and non-blocking warnings. A validator that itself raises is downgraded to a
+    warning so a bug in a check can never wedge the queue."""
+    errors: list[str] = []
+    warnings: list[str] = []
+    for name, severity, fn in _IDEA_VALIDATORS:
+        try:
+            msg = fn(idea)
+        except Exception as e:  # a broken check must not block real ideas
+            warnings.append(f"{name}: validator crashed ({e})")
+            continue
+        if msg:
+            (errors if severity == "error" else warnings).append(f"{name}: {msg}")
+    return ValidationResult(idea, errors, warnings)
 
 
 # ---------- suggestion auto-refill ----------
@@ -1805,6 +1935,24 @@ def _is_fallback_failure(status: str, combined: str) -> bool:
 
 
 def run_idea(provider: Provider, idea: str, time_budget_s: int, _is_fallback: bool = False) -> str:
+    # Pre-flight input validation: reject an unrunnable idea before spending any
+    # of the quota window on it. Warnings are logged but don't block; errors mark
+    # the idea "invalid" and drop it (no run dir, no retry). A fallback re-run
+    # skips this — the same text already passed on the primary attempt.
+    if VALIDATE_IDEAS and not _is_fallback:
+        result = validate_idea(idea)
+        for w in result.warnings:
+            log(f"[{provider.name}] Idea validation warning: {w}")
+        if not result.ok:
+            log(f"[{provider.name}] Idea rejected by input validation: "
+                f"{'; '.join(result.errors)}")
+            clear_retry(idea)  # never retry an idea that can't pass validation
+            mark_done(idea, "invalid", _VALIDATION_RUNDIR)
+            notify_run_complete(provider.name, idea, "invalid", _VALIDATION_RUNDIR)
+            dd_emit_run(provider.name, "invalid")
+            notify_desktop("last_second_usage: idea invalid", idea[:120])
+            return "invalid"
+
     run_dir = _make_run_dir(idea)
     log(f"[{provider.name}] Running idea in {run_dir.name} (budget {time_budget_s}s): {idea}")
     notify_desktop("last_second_usage: running idea", idea[:120])
@@ -2191,6 +2339,48 @@ def cmd_plan() -> None:
         print()
     if not any_would_run:
         print("No ideas would run right now.")
+
+
+def cmd_validate() -> bool:
+    """Pre-check every pending idea with the input-validation framework without
+    running anything. Prints per-idea errors/warnings and a summary. Returns
+    True when no idea has a blocking error (suitable as an exit code)."""
+    ideas = pending_ideas()
+    print(_c("Idea input validation (no ideas will be executed)", "1"))
+    if not VALIDATE_IDEAS:
+        print(_c("  NOTE: VALIDATE_IDEAS=0 — enforcement is disabled at run time; "
+                 "this is a preview only.", "33"))
+    print()
+    if not ideas:
+        print("Queue is empty; nothing to validate.")
+        return True
+
+    n_bad = n_warn = 0
+    for i, idea in enumerate(ideas, 1):
+        result = validate_idea(idea)
+        if result.ok and not result.warnings:
+            mark = _c("OK   ", "32")
+        elif result.ok:
+            mark = _c("WARN ", "33")
+            n_warn += 1
+        else:
+            mark = _c("ERROR", "31", "1")
+            n_bad += 1
+        print(f"  {mark} {i:>2}. {idea[:100]}")
+        for e in result.errors:
+            print(f"          {_c('✗', '31')} {e}")
+        for w in result.warnings:
+            print(f"          {_c('!', '33')} {w}")
+
+    print()
+    n_ok = len(ideas) - n_bad - n_warn
+    print(f"{len(ideas)} idea(s): {_c(str(n_ok) + ' clean', '32')}, "
+          f"{_c(str(n_warn) + ' with warnings', '33')}, "
+          f"{_c(str(n_bad) + ' invalid', '31')}.")
+    if n_bad:
+        print(_c(f"  {n_bad} idea(s) would be rejected at run time and recorded "
+                 f"'invalid' (set VALIDATE_IDEAS=0 to run them anyway).", "31"))
+    return n_bad == 0
 
 
 def cmd_check() -> bool:
@@ -2674,6 +2864,8 @@ def main() -> None:
         cmd_archive()
     elif cmd == "plan":
         cmd_plan()
+    elif cmd == "validate":
+        sys.exit(0 if cmd_validate() else 1)
     elif cmd == "notify-test":
         cmd_notify_test()
     elif cmd == "datadog-test":

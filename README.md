@@ -24,6 +24,7 @@ cd last_second_usage
 
 python3 last_second.py status            # window status (all providers) + pending ideas
 python3 last_second.py plan              # dry-run: preview which ideas would run, run nothing
+python3 last_second.py validate          # pre-check every pending idea (errors/warnings); run nothing
 python3 last_second.py check             # evaluate once; run ideas if triggered
 python3 last_second.py watch             # poll every 60s (leave running in a terminal)
 python3 last_second.py run-one           # force-run the next idea on Claude now (testing)
@@ -260,6 +261,9 @@ Add ideas by appending lines to `ideas.txt` (top idea runs first). Each run:
 | `REFILL_MINUTES` | `60` | When the queue is empty and ≤ this many min remain, auto-pull a random idea from `IDEAS_SUGGESTIONS.md` |
 | `SUGGESTIONS_FILE` | `../IDEAS_SUGGESTIONS.md` | Source of suggestions for auto-refill |
 | `CHECK_INTERVAL` | `60` | Watch-mode poll interval (seconds) |
+| `VALIDATE_IDEAS` | `1` | Pre-check each idea before running it; a malformed idea is recorded `invalid` and dropped (never retried). `0` disables enforcement |
+| `IDEA_MIN_LENGTH` | `10` | Reject ideas shorter than this many characters |
+| `IDEA_MAX_LENGTH` | `2000` | Reject ideas longer than this many characters |
 | `CLAUDE_FLAGS` | `--permission-mode acceptEdits` | Extra flags for `claude -p` |
 | `COPILOT_ENABLED` | `0` | `1` also monitors GitHub Copilot |
 | `COPILOT_THRESHOLD_MINUTES` | `1440` | Activate when ≤ this many minutes remain before Copilot's monthly reset |

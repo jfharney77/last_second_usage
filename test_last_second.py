@@ -944,6 +944,86 @@ def test_run_idea_fallback_failure_keeps_primary_handling(run_idea_env, monkeypa
     assert requeued == ["ship a feature"]  # idea requeued for next window
 
 
+# ---------- input validation framework ----------
+
+def test_validate_idea_accepts_a_normal_idea():
+    r = ls.validate_idea("Add a dark mode toggle to the settings page")
+    assert r.ok and bool(r) and not r.errors and not r.warnings
+
+
+@pytest.mark.parametrize("idea, rule", [
+    ("", "nonempty"),
+    ("   ", "nonempty"),
+    ("hi", "min_length"),
+    ("x" * 5000, "max_length"),
+    ("12345 67890 !!!", "has_letters"),
+    ("Build a <component> for the dashboard", "placeholder"),
+    ("Refactor the auth module {{name}}", "placeholder"),
+    ("Add a logger\x07 to the app", "control_chars"),
+])
+def test_validate_idea_rejects_bad_inputs(idea, rule):
+    r = ls.validate_idea(idea)
+    assert not r.ok
+    assert any(e.startswith(rule) for e in r.errors), r.errors
+
+
+def test_validate_idea_warns_but_passes_on_todo_marker():
+    r = ls.validate_idea("Add a TODO scanner to the linter")
+    assert r.ok                                  # TODO is only a warning
+    assert any(w.startswith("todo_marker") for w in r.warnings)
+
+
+def test_validate_idea_respects_length_env(monkeypatch):
+    monkeypatch.setattr(ls, "IDEA_MIN_LENGTH", 3)
+    assert ls.validate_idea("fix bug").ok        # would fail at the default 10
+
+
+def test_validator_crash_is_downgraded_to_warning(monkeypatch):
+    def boom(idea):
+        raise RuntimeError("kaboom")
+    monkeypatch.setattr(ls, "_IDEA_VALIDATORS",
+                        ls._IDEA_VALIDATORS + [("boom", "error", boom)])
+    r = ls.validate_idea("a perfectly good idea here")
+    assert r.ok                                  # a broken check never blocks
+    assert any("boom" in w for w in r.warnings)
+
+
+def test_run_idea_rejects_invalid_without_running(run_idea_env, monkeypatch):
+    monkeypatch.setattr(ls, "VALIDATE_IDEAS", True)
+    monkeypatch.setattr(ls, "DESKTOP_NOTIFY", False)  # don't shell out to notify-send
+    calls = []
+    monkeypatch.setattr(ls.subprocess, "run",
+                        lambda cmd, **kw: calls.append(cmd) or _proc(stdout="", returncode=0))
+
+    status = ls.run_idea(ls.CLAUDE_PROVIDER, "x", 30)  # too short -> invalid
+
+    assert status == "invalid"
+    assert calls == []                                 # provider never invoked
+    done = (run_idea_env / "ideas_done.txt").read_text()
+    assert "[invalid]" in done
+    assert "x" not in ls.pending_ideas()               # dropped, not requeued
+    assert ls.retry_ready_at("x") is None              # no retry scheduled
+
+
+def test_run_idea_invalid_disabled_runs_anyway(run_idea_env, monkeypatch):
+    monkeypatch.setattr(ls, "VALIDATE_IDEAS", False)
+    monkeypatch.setattr(ls.subprocess, "run",
+                        lambda cmd, **kw: _proc(stdout="ok", returncode=0))
+    status = ls.run_idea(ls.CLAUDE_PROVIDER, "x", 30)  # would be invalid if enforced
+    assert status == "ok"
+
+
+def test_cmd_validate_exit_status(state_files):
+    state_files["IDEAS_FILE"].write_text(
+        "Add a proper status dashboard view\n"
+        "x\n"                                          # too short -> invalid
+    )
+    assert ls.cmd_validate() is False                  # one invalid idea
+
+    state_files["IDEAS_FILE"].write_text("Add a proper status dashboard view\n")
+    assert ls.cmd_validate() is True
+
+
 # ---------- analytics / stats ----------
 
 def _write_done(path, lines):
