@@ -27,6 +27,7 @@ DONE_FILE = BASE_DIR / "ideas_done.txt"
 IDEAS_FILE = BASE_DIR / "ideas.txt"
 WATCH_LOG = BASE_DIR / "watch.log"
 STATIC_DIR = Path(__file__).resolve().parent / "static"
+NOTES_FILE = BASE_DIR / ".run_notes.json"
 
 # Each provider's runner writes its transcript under a distinct name; that's
 # how a run directory is attributed. claude_output.md exists today; the
@@ -128,6 +129,7 @@ def get_run(name: str):
         "status": meta.get("status", "unknown"),
         "finished_at": meta.get("finished_at"),
         "provider": provider,
+        "note": _load_notes().get(name, ""),
         "summary": read_text_capped(run_dir / "SUMMARY.md"),
         "output": read_text_capped(run_dir / output_name),
         "error": read_text_capped(run_dir / "claude_error.log")
@@ -446,6 +448,51 @@ def get_run_diff(name: str):
     if not hunks:
         return {"diff": "No file changes between runs.", "against": prev_dir.name}
     return {"diff": "\n\n".join(hunks), "against": prev_dir.name}
+
+
+@app.get("/api/notes")
+def get_all_notes():
+    """Return all run notes as {run_name: note_text}."""
+    return {"notes": _load_notes()}
+
+
+def _load_notes() -> dict[str, str]:
+    if not NOTES_FILE.exists():
+        return {}
+    try:
+        data = json.loads(NOTES_FILE.read_text())
+        return data if isinstance(data, dict) else {}
+    except (ValueError, OSError):
+        return {}
+
+
+def _save_notes(notes: dict[str, str]) -> None:
+    NOTES_FILE.write_text(json.dumps(notes, indent=2) + "\n")
+
+
+class NotePayload(BaseModel):
+    note: str
+
+
+@app.get("/api/runs/{name}/notes")
+def get_run_notes(name: str):
+    safe_run_dir(name)
+    notes = _load_notes()
+    return {"note": notes.get(name, "")}
+
+
+@app.put("/api/runs/{name}/notes")
+def put_run_notes(name: str, payload: NotePayload):
+    safe_run_dir(name)
+    if len(payload.note) > 4000:
+        raise HTTPException(400, "note too long (max 4000 chars)")
+    notes = _load_notes()
+    if payload.note.strip():
+        notes[name] = payload.note
+    else:
+        notes.pop(name, None)
+    _save_notes(notes)
+    return {"ok": True}
 
 
 @app.get("/")

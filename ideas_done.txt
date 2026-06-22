@@ -361,3 +361,7 @@
 2026-06-22 11:07 [ok] For the projects_landing project: [New capability] Project health badges — Check for missing README, requirements.txt, uncommitted changes. -> masterloop (opus)
 2026-06-22 11:08 [ok] For the sim_digrading project: [Performance] GPU-accelerated parallel runs — Run multiple seeds in parallel on GPU. -> masterloop (opus)
 2026-06-22 11:08 [ok] For the stock-agents project: [Polish] Earnings event badges — Surface upcoming earnings dates or event markers directly in the report header. -> masterloop (sonnet)
+2026-06-22 11:10 [ok] For the last_second_usage project: [Performance] Idea-level timeouts — Let each idea define a max runtime so one slow job doesn't block the queue. -> masterloop (opus)
+2026-06-22 11:12 [ok] For the projects_landing project: [New capability] Quick-start buttons — "Run Backend/Frontend" buttons with live status. -> masterloop (opus)
+2026-06-22 12:30 [ok] For the last_second_usage project: [Polish] Run notes panel — Attach short operator notes to a completed run for later review. -> last_second_usage
+2026-06-22 11:13 [ok] For the stock-agents project: [Performance] Cached watchlist refresh — Cache watchlist metadata so repeated runs don’t re-fetch unchanged company context. -> masterloop (opus)

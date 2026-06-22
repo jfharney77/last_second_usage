@@ -8,6 +8,7 @@ watch.log
 .token_cache.json
 .paused
 .run_presets.json
+.run_notes.json
 
 # Local Copilot usage doc (the .example.json is committed as a template)
 .copilot_usage.json

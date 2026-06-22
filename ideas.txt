@@ -1,8 +1,6 @@
 # One idea per line. Lines starting with # are ignored.
 # The top idea is processed first and moved to ideas_done.txt when run.
 
-For the last_second_usage project: [Performance] Idea-level timeouts — Let each idea define a max runtime so one slow job doesn't block the queue.
-For the last_second_usage project: [Polish] Run notes panel — Attach short operator notes to a completed run for later review.
 For the last_second_usage project: [Docs] Command cookbook — Add a compact examples section for common `run` and `check` workflows.
 For the last_second_usage project: [Polish] `ideas.txt` line count badge — In the status output, show how many actionable ideas remain in `ideas.txt` (excluding comments/blanks) so operators know at a glance how long the queue will run.
 For the last_second_usage project: [Dev ergo] `--dry-run` flag for `run` — Add a `--dry-run` flag that prints which idea would be executed and estimated token cost without actually invoking the agent, for safe pre-flight checks.

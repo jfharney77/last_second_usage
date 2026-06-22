@@ -1398,3 +1398,63 @@ python3 last_second.py validate    # shows "[max 90s]" next to capped ideas
   queue UI (alongside the drag-and-drop reorder) could make it discoverable.
 - Caps are absolute seconds, not a fraction of the remaining window; a
   `[timeout=50%]`-style relative cap could be a future addition.
+
+## [Polish] Run notes panel — Attach operator notes to completed runs
+
+Adds a lightweight "Notes" panel to the run detail view in the webapp so operators
+can annotate completed runs with context ("deployed", "needs follow-up",
+"superseded by X") and retrieve that context later.
+
+### What changed
+
+**`webapp/app.py`**
+
+- New `NOTES_FILE = BASE_DIR / ".run_notes.json"` constant — a flat JSON object
+  mapping `run_dir_name → note_text`, stored beside the other local state files.
+- `_load_notes()` / `_save_notes()` helpers with the same corruption-tolerance
+  (non-object payload → `{}`) used by `_load_presets()`.
+- `GET /api/notes` — returns all notes as `{notes: {name: text, …}}` so the
+  dashboard can show note indicators on page load without fetching each run.
+- `GET /api/runs/{name}/notes` — returns `{note: text}` for a single run.
+- `PUT /api/runs/{name}/notes` — saves or clears a note (clearing when the
+  payload is blank). Validates the run dir exists via `safe_run_dir`, and rejects
+  notes over 4000 chars. Returns `{ok: true}`.
+- `GET /api/runs/{name}` — extended to include the `note` field directly, so the
+  detail panel renders the current note without an extra round-trip.
+
+**`webapp/static/index.html`**
+
+- `runNotes` module-level dict tracks notes for all loaded runs, populated on
+  page load (from `/api/notes`) and updated whenever a detail panel opens or a
+  save completes.
+- Run list items show a `📝` indicator badge when a note exists for that run,
+  so annotated runs are visible without opening them.
+- `load()` now fetches `/api/notes` in parallel with `/api/runs` and the log so
+  indicators appear immediately on page load (with a `.catch(() => ({}))` fallback
+  so a missing endpoint never breaks the dashboard).
+- `loadDetail()` inserts a **Notes** section before Summary — a `<textarea>`
+  pre-filled with the existing note and a **Save note** button. The textarea
+  grows with content (resizable, max-height 200px) and its border highlights
+  amber on focus, consistent with the existing accent colour.
+- `saveNote(name)` — `PUT`s to `/api/runs/{name}/notes`, updates `runNotes`,
+  re-renders the run list (to sync the indicator), and shows "Saved ✓" /
+  "Error saving note" feedback, then resets the button after 1.5s.
+
+### Usage
+
+```bash
+python3 webapp/app.py   # http://localhost:8400
+# Select any run.  The "Notes" section appears at the top of the detail panel.
+# Type a note and click "Save note".  A 📝 indicator appears in the run list.
+# Notes persist in .run_notes.json across page reloads.
+```
+
+### What remains
+
+- **Search by note text**: notes are write-only for now; a text search across
+  notes (or surfacing them in the archive command) would let operators find runs
+  by their annotation.
+- **Export / backup**: notes live in `.run_notes.json` only; backing them up
+  alongside `artifacts.zip` via the bundler would make them portable.
+- **Character limit UI hint**: the 4000-char server limit is enforced silently;
+  a client-side counter would make it visible before hitting the API.
