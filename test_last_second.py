@@ -70,6 +70,7 @@ def state_files(monkeypatch, tmp_path):
         "IDEAS_FILE": tmp_path / "ideas.txt",
         "DONE_FILE": tmp_path / "ideas_done.txt",
         "SUGGESTIONS_FILE": tmp_path / "IDEAS_SUGGESTIONS.md",
+        "PRESETS_FILE": tmp_path / ".run_presets.json",
     }
     for name, p in paths.items():
         monkeypatch.setattr(ls, name, p)
@@ -915,3 +916,91 @@ def test_discord_webhook_notification_shape():
     assert "an idea" in payload["content"]
     assert "claude" in payload["content"]
     assert headers["Content-Type"] == "application/json"
+
+
+# ---------- saved run presets ----------
+
+def test_save_preset_snapshots_pending_ideas(state_files):
+    state_files["IDEAS_FILE"].write_text(
+        "# header comment\n\nFor the A project: First\nFor the B project: Second\n"
+    )
+    count = ls.save_preset("fave", ls.pending_ideas())
+    assert count == 2
+    stored = json.loads(state_files["PRESETS_FILE"].read_text())
+    assert list(stored) == ["fave"]
+    assert stored["fave"]["ideas"] == [
+        "For the A project: First",
+        "For the B project: Second",
+    ]
+    assert "created" in stored["fave"]
+
+
+def test_load_preset_appends_below_existing_queue(state_files):
+    state_files["IDEAS_FILE"].write_text("# keep me\nExisting idea\n")
+    ls.save_preset("p", ["Preset one", "Preset two"])
+    added = ls.load_preset("p")
+    assert added == ["Preset one", "Preset two"]
+    text = state_files["IDEAS_FILE"].read_text()
+    assert text == "# keep me\nExisting idea\nPreset one\nPreset two\n"
+    assert ls.pending_ideas() == ["Existing idea", "Preset one", "Preset two"]
+
+
+def test_load_preset_replace_clears_pending_but_keeps_comments(state_files):
+    state_files["IDEAS_FILE"].write_text("# header\nOld idea A\nOld idea B\n")
+    ls.save_preset("p", ["Fresh idea"])
+    added = ls.load_preset("p", replace=True)
+    assert added == ["Fresh idea"]
+    assert ls.pending_ideas() == ["Fresh idea"]
+    assert "# header" in state_files["IDEAS_FILE"].read_text()
+    assert "Old idea A" not in state_files["IDEAS_FILE"].read_text()
+
+
+def test_load_missing_preset_returns_none(state_files):
+    assert ls.load_preset("nope") is None
+
+
+def test_delete_preset(state_files):
+    ls.save_preset("p", ["x"])
+    assert ls.delete_preset("p") is True
+    assert ls.delete_preset("p") is False
+    assert json.loads(state_files["PRESETS_FILE"].read_text()) == {}
+
+
+def test_save_preset_overwrites(state_files):
+    ls.save_preset("p", ["old"])
+    ls.save_preset("p", ["new1", "new2"])
+    stored = json.loads(state_files["PRESETS_FILE"].read_text())
+    assert stored["p"]["ideas"] == ["new1", "new2"]
+
+
+def test_load_presets_corrupt_file_recovers(state_files):
+    state_files["PRESETS_FILE"].write_text("{ not json")
+    assert ls._load_presets() == {}
+
+
+def test_cmd_presets_save_and_list(state_files, monkeypatch, capsys):
+    state_files["IDEAS_FILE"].write_text("Idea one\nIdea two\n")
+    monkeypatch.setattr(ls.sys, "argv", ["last_second.py", "presets", "save", "weekly"])
+    ls.cmd_presets()
+    monkeypatch.setattr(ls.sys, "argv", ["last_second.py", "presets", "list"])
+    ls.cmd_presets()
+    out = capsys.readouterr().out
+    assert "Saved preset 'weekly' with 2 idea(s)" in out
+    assert "weekly" in out
+
+
+def test_cmd_presets_save_empty_queue_exits(state_files, monkeypatch):
+    state_files["IDEAS_FILE"].write_text("# only comments\n")
+    monkeypatch.setattr(ls.sys, "argv", ["last_second.py", "presets", "save", "x"])
+    with pytest.raises(SystemExit):
+        ls.cmd_presets()
+
+
+def test_cmd_presets_load_replace_flag(state_files, monkeypatch, capsys):
+    state_files["IDEAS_FILE"].write_text("Old\n")
+    ls.save_preset("p", ["A", "B"])
+    monkeypatch.setattr(ls.sys, "argv", ["last_second.py", "presets", "load", "p", "--replace"])
+    ls.cmd_presets()
+    out = capsys.readouterr().out
+    assert "Replaced queue with 2 idea(s)" in out
+    assert ls.pending_ideas() == ["A", "B"]

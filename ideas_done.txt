@@ -315,3 +315,4 @@
 2026-06-22 09:41 [ok] For the last_second_usage project: [New capability] Copilot quota monitoring — Monitor GitHub Copilot in addition to Claude Code. -> masterloop (opus)
 2026-06-22 09:48 [ok] For the last_second_usage project: [Integration] Discord bot integration — Control runs via Discord commands. -> masterloop (opus)
 2026-06-22 09:53 [ok] For the last_second_usage project: [Performance] Parallel idea execution — Run multiple independent ideas concurrently. -> masterloop (opus)
+2026-06-22 10:00 [ok] For the last_second_usage project: [Robustness] Multi-provider fallback — If the primary provider (Claude) hits a rate limit or 500 during a run, automatically retry the idea with a fallback provider (e.g., GPT-4o) and log which provider ultimately completed it. -> masterloop (opus)

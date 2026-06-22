@@ -22,6 +22,7 @@ Commands:
     run-one [prov]    Process the next idea now, ignoring conditions (testing).
                       prov = claude (default) or copilot.
     prioritize        Re-order ideas.txt by estimated impact/effort.
+    presets <sub>     Save/re-load favorite queue combinations (see below).
     generate          Generate ideas now if the queue is low (normally auto-runs during check).
     stats             Print historical run analytics (success rate, category breakdown).
     pause               Pause the queue; check/watch skip processing until resumed.
@@ -29,6 +30,16 @@ Commands:
     notify-test         Send a test webhook/Slack/Discord notification (verify WEBHOOK_URL).
     copilot-usage       Validate/explain the Copilot usage source (setup doctor).
     discord             Run the Discord control bot (drive commands from a channel).
+
+Saved run presets (the `presets` command):
+    presets list              List saved presets.
+    presets save NAME         Snapshot the current queue as a named preset.
+    presets show NAME         Print the ideas stored in a preset.
+    presets load NAME         Append a preset's ideas to the queue.
+    presets load NAME --replace   Replace the pending queue with the preset.
+    presets delete NAME       Remove a preset.
+  Presets are stored in .run_presets.json so a favorite combination of ideas
+  can be re-run later without rebuilding the queue by hand.
 
 Trigger conditions (env-overridable):
     THRESHOLD_MINUTES  default 45   - minutes left in the block to activate
@@ -122,6 +133,7 @@ RUNS_DIR = BASE_DIR / "runs"
 BACKOFF_FILE = BASE_DIR / ".limit_backoff"  # persists "wait until window reset" across checks (Claude)
 COPILOT_BACKOFF_FILE = BASE_DIR / ".limit_backoff_copilot"  # same, for the Copilot provider
 RETRIES_FILE = BASE_DIR / ".idea_retries.json"  # per-idea timeout retry counts
+PRESETS_FILE = BASE_DIR / ".run_presets.json"  # named, saved snapshots of the idea queue
 TOKEN_CACHE_FILE = BASE_DIR / ".token_cache.json"  # cached token limit + age
 PAUSE_FILE = BASE_DIR / ".paused"  # when present, check skips processing
 SUGGESTIONS_FILE = Path(os.getenv("SUGGESTIONS_FILE", str(BASE_DIR.parent / "IDEAS_SUGGESTIONS.md")))
@@ -825,6 +837,155 @@ def cmd_prioritize() -> None:
     for i, ln in enumerate([l for l in ordered if l.strip() and not l.strip().startswith("#")][:5], 1):
         print(f"  {i}. {ln}")
     print("  ...")
+
+
+# ---------- saved run presets ----------
+#
+# A preset is a named snapshot of a set of ideas — a "favorite combination"
+# the user can re-load into the queue later without rebuilding it by hand.
+# Presets are stored in PRESETS_FILE as {name: {"created": iso, "ideas": [...]}}
+# and shared with the same _FILE_LOCK as the rest of the queue state.
+
+
+def _load_presets() -> dict:
+    if not PRESETS_FILE.exists():
+        return {}
+    try:
+        data = json.loads(PRESETS_FILE.read_text())
+    except (ValueError, OSError):
+        return {}
+    # Tolerate hand-edits/corruption: a non-object payload would break callers.
+    return data if isinstance(data, dict) else {}
+
+
+def _save_presets(presets: dict) -> None:
+    PRESETS_FILE.write_text(json.dumps(presets, indent=2) + "\n")
+
+
+def save_preset(name: str, ideas: list[str]) -> int:
+    """Store `ideas` under `name`, overwriting any existing preset. Returns the count saved."""
+    with _FILE_LOCK:
+        presets = _load_presets()
+        presets[name] = {
+            "created": dt.datetime.now().isoformat(timespec="seconds"),
+            "ideas": ideas,
+        }
+        _save_presets(presets)
+        return len(ideas)
+
+
+def delete_preset(name: str) -> bool:
+    """Remove a preset. Returns True if it existed."""
+    with _FILE_LOCK:
+        presets = _load_presets()
+        if name not in presets:
+            return False
+        del presets[name]
+        _save_presets(presets)
+        return True
+
+
+def load_preset(name: str, replace: bool = False) -> list[str] | None:
+    """Push a preset's ideas onto the queue. Returns the ideas added, or None if no such preset.
+
+    By default the preset's ideas are appended below the current queue; with
+    `replace=True` the pending queue is cleared first (comments are preserved).
+    """
+    with _FILE_LOCK:
+        presets = _load_presets()
+        entry = presets.get(name)
+        if entry is None:
+            return None
+        ideas = [i for i in entry.get("ideas", []) if i.strip()]
+
+        if replace:
+            # Keep leading comments/blank lines, drop existing pending ideas.
+            existing_lines = IDEAS_FILE.read_text().splitlines() if IDEAS_FILE.exists() else []
+            kept = [ln for ln in existing_lines
+                    if not ln.strip() or ln.strip().startswith("#")]
+            body = "\n".join(kept)
+            if body and not body.endswith("\n"):
+                body += "\n"
+        else:
+            body = IDEAS_FILE.read_text() if IDEAS_FILE.exists() else ""
+            if body and not body.endswith("\n"):
+                body += "\n"
+
+        IDEAS_FILE.write_text(body + "".join(idea + "\n" for idea in ideas))
+        return ideas
+
+
+_PRESETS_USAGE = (
+    "Usage: presets <list | save NAME | show NAME | load NAME [--replace] | delete NAME>"
+)
+
+
+def cmd_presets() -> None:
+    """Manage saved queue presets (favorite combinations of ideas)."""
+    args = sys.argv[2:]
+    sub = args[0] if args else "list"
+
+    if sub == "list":
+        presets = _load_presets()
+        if not presets:
+            print("No saved presets. Create one with: presets save <name>")
+            return
+        print(f"Saved presets ({len(presets)}):")
+        for name in sorted(presets):
+            entry = presets[name]
+            count = len(entry.get("ideas", []))
+            created = entry.get("created", "?")
+            print(f"  {name:<24} {count:>3} idea(s)   saved {created}")
+        return
+
+    if sub in ("save", "show", "load", "delete") and len(args) < 2:
+        print(f"{sub}: a preset name is required.\n{_PRESETS_USAGE}")
+        sys.exit(2)
+
+    if sub == "save":
+        name = args[1]
+        ideas = pending_ideas()
+        if not ideas:
+            print("Queue is empty — nothing to save.")
+            sys.exit(1)
+        count = save_preset(name, ideas)
+        print(f"Saved preset '{name}' with {count} idea(s) from the current queue.")
+        return
+
+    if sub == "show":
+        name = args[1]
+        entry = _load_presets().get(name)
+        if entry is None:
+            print(f"No preset named '{name}'.")
+            sys.exit(1)
+        ideas = entry.get("ideas", [])
+        print(f"Preset '{name}' — {len(ideas)} idea(s), saved {entry.get('created', '?')}:")
+        for i, idea in enumerate(ideas, 1):
+            print(f"  {i}. {idea}")
+        return
+
+    if sub == "load":
+        name = args[1]
+        replace = "--replace" in args[2:]
+        added = load_preset(name, replace=replace)
+        if added is None:
+            print(f"No preset named '{name}'.")
+            sys.exit(1)
+        verb = "Replaced queue with" if replace else "Appended"
+        print(f"{verb} {len(added)} idea(s) from preset '{name}'.")
+        return
+
+    if sub == "delete":
+        name = args[1]
+        if delete_preset(name):
+            print(f"Deleted preset '{name}'.")
+        else:
+            print(f"No preset named '{name}'.")
+            sys.exit(1)
+        return
+
+    print(f"Unknown presets subcommand: {sub}\n{_PRESETS_USAGE}")
+    sys.exit(2)
 
 
 # ---------- idea auto-generation ----------
@@ -1842,6 +2003,8 @@ def main() -> None:
         cmd_copilot_usage()
     elif cmd == "discord":
         cmd_discord()
+    elif cmd == "presets":
+        cmd_presets()
     else:
         print(__doc__)
         sys.exit(2)

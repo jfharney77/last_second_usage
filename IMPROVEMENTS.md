@@ -546,3 +546,58 @@ default**, so single-provider behavior is byte-for-byte unchanged.
 > running Python/pytest here, so the change was verified by inspection. The
 > fallback path is fully gated behind `FALLBACK_ENABLED` (default off), so the
 > existing suite is unaffected. Run `python -m pytest -q` to confirm.
+
+## [Integration] Saved run presets — re-run favorite idea combinations
+
+Lets you snapshot a set of queued ideas under a name and re-load it later
+without rebuilding the queue by hand (e.g. a recurring "weekly polish pass" or a
+curated demo set). A new `presets` command and a small `.run_presets.json` store.
+
+### What changed (`last_second.py`)
+
+- New `PRESETS_FILE = BASE_DIR / ".run_presets.json"` constant (git-ignored),
+  holding `{name: {"created": iso, "ideas": [...]}}`.
+- Helpers, all under the existing `_FILE_LOCK` so they're consistent with the
+  rest of the queue-state mutations:
+  - `_load_presets()` / `_save_presets()` — JSON load with the same
+    corruption tolerance as `_load_retries()` (a non-object/garbage payload
+    degrades to `{}` rather than crashing).
+  - `save_preset(name, ideas)` — snapshot, overwriting any existing name.
+  - `load_preset(name, replace=False)` — append the preset's ideas below the
+    current queue, or with `replace=True` swap out the pending ideas while
+    preserving leading comments/blank lines. Reuses the same trailing-newline
+    discipline as `requeue_idea_bottom`. Returns `None` for an unknown name.
+  - `delete_preset(name)` — remove, returning whether it existed.
+- `cmd_presets()` dispatches the `list | save | show | load [--replace] |
+  delete` subcommands from `sys.argv`, with friendly errors and non-zero exits
+  for missing names / unknown presets / empty-queue saves. `list` is the default
+  when no subcommand is given.
+- Wired into `main()` (`presets` → `cmd_presets`) and documented in the module
+  docstring (command list + a dedicated subcommand block).
+
+### Docs
+
+- `README.md`: new "Saved run presets" section with the full command set, plus a
+  one-line mention in the Usage block.
+- `.gitignore`: ignore `.run_presets.json` alongside the other local state files.
+
+### Behavior / compatibility
+
+- Purely additive: no existing command, file format, or queue behavior changes.
+  The queue is still plain `ideas.txt`; presets only read from / write to it via
+  the existing `pending_ideas()` and the same newline/comment conventions.
+
+### Tests (`test_last_second.py`)
+
+- Added `PRESETS_FILE` to the `state_files` fixture and ten tests covering:
+  save snapshots only pending ideas (comments excluded); append vs. `--replace`
+  load (replace keeps comments, drops old ideas); unknown-name load returns
+  `None`; delete idempotence; overwrite-on-save; corrupt-file recovery; and the
+  `cmd_presets` save/list and load `--replace` paths (incl. the empty-queue
+  `SystemExit`).
+
+> Note: as with the prior entries, the environment's permission policy blocked
+> running Python/pytest here, so the change was verified by inspection and
+> `py_compile` could not be run either. The feature is additive and gated behind
+> a new command, so the existing suite is unaffected. Run `python -m pytest -q`
+> to confirm.

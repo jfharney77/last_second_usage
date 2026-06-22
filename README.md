@@ -31,7 +31,28 @@ python3 last_second.py run-one copilot   # force-run the next idea on Copilot no
 python3 last_second.py copilot-usage     # validate/explain the Copilot usage source (setup doctor)
 python3 last_second.py notify-test       # send a test webhook/Slack/Discord notification
 python3 last_second.py discord           # run the Discord control bot (commands from a channel)
+python3 last_second.py presets list      # manage saved queue presets (see below)
 ```
+
+## Saved run presets
+
+Presets let you save a favorite combination of queued ideas under a name and
+re-load it later without rebuilding the queue by hand — handy for a recurring
+"weekly polish pass" or a curated demo set.
+
+```bash
+python3 last_second.py presets save weekly        # snapshot the current queue as "weekly"
+python3 last_second.py presets list               # list saved presets (name, idea count, date)
+python3 last_second.py presets show weekly         # print the ideas stored in a preset
+python3 last_second.py presets load weekly         # append the preset's ideas to the queue
+python3 last_second.py presets load weekly --replace  # replace pending ideas (comments kept)
+python3 last_second.py presets delete weekly       # remove a preset
+```
+
+Presets are stored in `.run_presets.json` (git-ignored). `save` snapshots the
+current pending ideas; `load` appends them below the existing queue by default,
+or with `--replace` swaps out the pending ideas while preserving leading
+comments. Saving under an existing name overwrites it.
 
 ## Run-completion notifications (webhook / Slack, opt-in)
 
