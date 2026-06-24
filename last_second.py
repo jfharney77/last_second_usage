@@ -1541,7 +1541,7 @@ def completed_ideas() -> set[str]:
     done = set()
     for ln in DONE_FILE.read_text().splitlines():
         if "[ok]" in ln or "[timeout-gaveup]" in ln:
-            m = re.search(r"\]\s+(.+?)\s+->\s+\S+$", ln)
+            m = re.search(r"\]\s+(.+)\s+->\s", ln)  # greedy: idea is everything before the last ' -> '
             if m:
                 done.add(m.group(1).strip())
     return done
