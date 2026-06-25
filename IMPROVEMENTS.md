@@ -1600,3 +1600,31 @@ No code changes — purely documentation.
   read queue health at a glance without counting rows.
 - `pending_ideas()` (the existing helper that already strips comments/blanks) is the
   sole source of truth — no new parsing logic.
+
+---
+
+## [Docs] PowerPoint explainer deck (`build_deck.py`)
+
+Added `build_deck.py`, a self-contained python-pptx script that generates
+`last_second_usage.pptx` — a 9-slide, 16:9 developer-dark-theme deck for
+presenting the project to Claude Code power users (~6 min talk).
+
+Slide outline follows `POWERPOINT_SPEC.md` exactly:
+
+| # | Slide | Key visual |
+|---|---|---|
+| 1 | Title | Large monospace title + amber rule |
+| 2 | The problem | Bullet list + used/wasted bar diagram |
+| 3 | What it is | Bullet list + watch command panel |
+| 4 | The trigger | Three-condition formula + annotated 5-hour timeline |
+| 5 | How it measures usage | ccusage explanation + status command panel |
+| 6 | The idea queue | Bullet list + before/after code panels |
+| 7 | Why it's safe | Safety properties + green result statement |
+| 8 | Demo / run | Illustrative terminal trace code panel |
+| 9 | Get started | Two-column setup/knobs/caveats + README link |
+
+Every slide carries speaker notes (compatible with `slides2video`). Theme uses
+GitHub-dark colors (BG `#0D1117`, AMBER `#F59E0B`, BLUE `#58A6FF`, GREEN
+`#3FB950`) with Consolas for code and Calibri for body text.
+
+Run:  `python3 build_deck.py`  →  writes `last_second_usage.pptx`.

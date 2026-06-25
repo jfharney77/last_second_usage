@@ -424,3 +424,133 @@
 2026-06-22 12:34 [ok] For the sim_digrading project: [New capability] Adversarial pair generation — Add a `--adversarial` flag to `main.py` that automatically runs the same company twice: once with `failure_rate=0` (clean) and once with `failure_rate=1.0` (fully degraded), then writes a side-by-side diff of `research_notes`, `analysis`, and `recommendation` to `runs/<timestamp>-<company>-adversarial-diff.html` for instant contrast. -> masterloop (opus)
 2026-06-22 12:35 [ok] For the triptris project: [Polish] Packing list PDF export — Offline reference checklist. -> masterloop (sonnet)
 2026-06-22 12:38 [exit-1] For the triptris project: [Polish] Multi-trip history — Reuse previous closet inventories. -> masterloop (sonnet)
+2026-06-22 17:24 [ok] For the tutorials project: [UX] One-command start scripts — `start.sh` per tutorial mirroring slides2video. -> masterloop (sonnet)
+2026-06-22 17:26 [ok] For the triptris project: [New capability] ICS calendar export — "Pack: bring X, buy Y" calendar event. -> masterloop (opus)
+2026-06-22 17:31 [ok] For the triptris project: [New capability] Weather-based packing alerts — Notify if weather changes after packing planned. -> masterloop (opus)
+2026-06-22 17:34 [ok] For the tutorials project: [New tutorial] Tutorial 7: SQLite persistence — Migrate Recipe Box from JSON to SQLite. -> masterloop (opus)
+2026-06-22 17:39 [ok] For the tutorials project: [Robustness] Shared verification harness — Smoke test each tutorial still runs. -> masterloop (opus)
+2026-06-22 17:39 [ok] For the triptris project: [Integration] Airline baggage policy API — Auto-fetch current baggage fees by airline. -> masterloop (opus)
+2026-06-22 17:42 [ok] For the tutorials project: [Performance] In-memory Excel upload — BytesIO + vectorized pandas. -> masterloop (opus)
+2026-06-22 17:45 [ok] For the triptris project: [New capability] Shared packing lists — Collaborate with travel companions on packing. -> masterloop (opus)
+2026-06-22 17:46 [ok] For the tutorials project: [Polish] Docker support — Pre-built images for consistent environments. -> masterloop (sonnet)
+2026-06-22 17:48 [ok] For the triptris project: [Integration] Packing list sync to Apple/Google Reminders — One-click export of the shopping list to the native reminders app so items can be checked off while shopping. -> masterloop (opus)
+2026-06-22 17:52 [ok] For the triptris project: [Integration] Shareable trip link — Generate a shareable URL for a packing plan so travel companions can review the same itinerary on another device. -> masterloop (opus)
+2026-06-22 17:53 [ok] For the tutorials project: [Polish] Completion certificates — Shareable badges after finishing. -> masterloop (sonnet)
+2026-06-22 17:56 [ok] For the triptris project: [Polish] Packing confidence meter — Show a simple confidence meter for the final plan so users know how much manual review is still needed. -> masterloop (sonnet)
+2026-06-22 17:56 [ok] For the tutorials project: [Polish] One root `run.sh <tutorial-number>` — Single script to start any tutorial. -> masterloop (sonnet)
+2026-06-22 18:00 [ok] For the triptris project: [New capability] Alternate bag options — Show how the plan changes if the user switches from carry-on to checked luggage or backpack. -> masterloop (opus)
+2026-06-22 18:02 [ok] For the triptris project: [Polish] Loading skeleton during vision analysis — Show a skeleton/spinner state while the closet and suitcase photos are being analyzed so the UI doesn't look frozen. -> masterloop (sonnet)
+2026-06-22 18:03 [ok] For the triptris project: [UX] "Start over" reset button — Add a control to clear uploaded photos and itinerary in one click to plan a fresh trip. -> masterloop (sonnet)
+2026-06-22 18:05 [ok] For the triptris project: [Dev ergo] Annotated `.env.example` — Provide a `.env.example` listing `ANTHROPIC_API_KEY` and the Walmart keys with inline comments noting the built-in-catalog fallback when omitted. -> masterloop (sonnet)
+2026-06-22 18:06 [ok] For the tutorials project: [New tutorial] Tutorial 8: Testing fundamentals — pytest and Vitest basics. -> masterloop (opus)
+2026-06-22 18:09 [ok] For the triptris project: [UX] Before/after trip comparison — Compare two trip packing plans. -> masterloop (sonnet)
+2026-06-22 18:11 [ok] For the tutorials project: [Integration] GitHub Codespaces support — One-click dev environment. -> masterloop (opus)
+2026-06-22 18:14 [ok] For the triptris project: [Integration] Hotel amenities integration — Factor in what the hotel provides. -> masterloop (opus)
+2026-06-22 18:17 [ok] For the triptris project: [New capability] Carbon footprint calculator — Estimate emissions of travel mode. -> masterloop (opus)
+2026-06-22 18:19 [ok] For the tutorials project: [Polish] AI-powered hint system — Contextual hints when learners get stuck. -> masterloop (sonnet)
+2026-06-22 18:21 [ok] For the tutorials project: [Docs] FAQ help section — Add a concise FAQ for common setup blockers and “what should I see?” questions. -> masterloop (sonnet)
+2026-06-22 18:24 [ok] For the tutorials project: [Polish] Time-to-complete badges — Show estimated completion time per tutorial to help learners choose the right starting point. -> masterloop (sonnet)
+2026-06-22 18:31 [ok] For the tutorials project: [New capability] Guided mini-quizzes — Add short check-in quizzes between major steps to reinforce concepts. -> masterloop (opus)
+2026-06-22 18:36 [ok] For the tutorials project: [Docs] Cross-reference index — Point learners to the next tutorial after they finish one, with a clear “do this next” path. -> masterloop (sonnet)
+2026-06-22 18:37 [ok] For the tutorials project: [Dev ergo] Per-tutorial `.gitignore` — Add a `.gitignore` (venv, `node_modules`, `__pycache__`) to each tutorial so beginners don't commit generated junk. -> masterloop (sonnet)
+2026-06-22 18:40 [ok] For the tutorials project: [Docs] Inline "common error → fix" boxes — Add a short troubleshooting callout at the 2–3 steps most likely to trip beginners (port in use, wrong directory, missing venv activation). -> masterloop (sonnet)
+2026-06-22 18:43 [timeout] For the triptris project: [Polish] Packing list QR code — Generate QR for sharing on social media. -> masterloop (sonnet)
+2026-06-22 18:49 [ok] For the tutorials project: [New tutorial] Tutorial 10: Real-time collaboration — WebSocket-based collaborative editing. -> masterloop (opus)
+2026-06-22 18:50 [ok] For the triptris project: [Integration] Travel buddy matchmaker — Find travelers with complementary packing strategies. -> masterloop (opus)
+2026-06-22 18:56 [ok] For the triptris project: [UX] Luggage weight estimator — Estimate total packed weight and warn when a bag is likely to exceed airline limits. -> masterloop (sonnet)
+2026-06-22 18:57 [ok] For the tutorials project: [Integration] Tutorial certification program — Milestone badges and certificates. -> masterloop (opus)
+2026-06-22 19:00 [ok] For the triptris project: [Integration] Outfit photo attachments — Let users attach reference photos for outfit combinations to make planning clearer. -> masterloop (opus)
+2026-06-22 19:02 [ok] For the tutorials project: [Polish] Learner path recommendations — Suggest next tutorials based on interests. -> masterloop (sonnet)
+2026-06-22 19:05 [ok] For the triptris project: [New capability] Duplicate item deduper — Automatically collapse repeated items across closet and suitcase lists. -> masterloop (opus)
+2026-06-22 19:08 [ok] For the triptris project: [Polish] Trip packing summary card — Show a one-screen recap of what is packed, bought, and still missing. -> masterloop (sonnet)
+2026-06-22 19:10 [ok] For the tutorials project: [New capability] Auto-graded challenges — LLM-based code evaluation per step. -> masterloop (opus)
+2026-06-22 19:14 [ok] For the tutorials project: [Docs] Instructor's implementation guide — How to teach these tutorials in classroom. -> masterloop (sonnet)
+2026-06-22 19:16 [ok] For the triptris project: [Docs] Destination-specific tips section — Add a small destination advice block for climate, plug adapters, and common packing gotchas. -> masterloop (sonnet)
+2026-06-22 19:18 [ok] For the triptris project: [Polish] Item category color-coding — Color-code the packing list rows by category (clothing, toiletries, electronics, documents) with a small swatch so the plan is easier to scan at a glance. -> masterloop (sonnet)
+2026-06-22 19:19 [ok] For the tutorials project: [UX] Interactive checkpoint quiz — Add short validation questions after each major step to confirm understanding. -> masterloop (sonnet)
+2026-06-22 19:20 [ok] For the triptris project: [Dev ergo] `.env.example` quick-setup script — Add a `setup.sh` that copies `.env.example` to `.env` and prints a checklist of which keys the user still needs to fill in, reducing first-run friction. -> masterloop (sonnet)
+2026-06-22 19:25 [ok] For the triptris project: [New capability] Outfit grid preview — After the packing optimizer produces a list, enumerate all valid outfit combinations (top × bottom × shoes, filtered by activity tags) and render them as an HTML grid where each cell shows the item names and a colour swatch derived from the item description, so the traveller can visually confirm coverage before packing. -> masterloop (opus)
+2026-06-22 19:26 [ok] For the tutorials project: [Docs] Quick-reference cheat sheets — Generate a one-page summary for each tutorial with the commands and key concepts. -> masterloop (sonnet)
+2026-06-22 19:37 [ok] For the tutorials project: [New capability] Branching tutorial paths — Offer optional advanced branches for learners who want extra depth. -> masterloop (opus)
+2026-06-22 19:43 [ok] For the tutorials project: [Integration] Sample solution diff viewer — Show a diff between a learner's work and the reference solution. -> masterloop (opus)
+2026-06-22 19:46 [ok] For the tutorials project: [Polish] Progress medal wall — Display earned tutorial badges on a simple public profile page. -> masterloop (sonnet)
+2026-06-22 19:54 [ok] For the tutorials project: [Polish] Estimated time badge in README — Add a `⏱ ~N min` badge at the top of each tutorial's README generated from a simple word-count heuristic, so learners can budget time before starting. -> masterloop (sonnet)
+2026-06-22 19:58 [ok] For the tutorials project: [Dev ergo] Root `health_check.sh` — Add a script that `cd`s into each tutorial, installs deps in a temp venv, starts the backend for 3 seconds, hits the health endpoint, and reports pass/fail -> masterloop (sonnet)
+2026-06-22 20:09 [ok] For the tutorials project: [New capability] Auto-generated tutorial index page — Add a `generate_index.py` script that scans all tutorial directories, extracts the title, estimated time (from README word count), stack tags (from `requirements.txt` / `package.json`), and difficulty, then writes a styled `index.html` at the repo root listing every tutorial as a clickable card — replacing the plain-text README table. -> masterloop (opus)
+2026-06-24 06:59 [exit-1] For the personal_hacker project: Implement spec A01:2025 — Broken Access Control (see docs/specs/owasp2025/A01-broken-access-control.md) -> phloop
+2026-06-24 14:59 [exit-1] For the personal_hacker project: Implement spec A02:2025 — Security Misconfiguration (see docs/specs/owasp2025/A02-security-misconfiguration.md) -> phloop
+2026-06-24 15:08 [ok] For the personal_hacker project: Implement spec A03:2025 — Software Supply Chain Failures (see docs/specs/owasp2025/A03-software-supply-chain-failures.md) -> phloop
+2026-06-24 15:16 [ok] For the personal_hacker project: Implement spec A04:2025 — Cryptographic Failures (see docs/specs/owasp2025/A04-cryptographic-failures.md) -> phloop
+2026-06-24 15:53 [ok] For the personal_hacker project: Implement spec A05:2025 — Injection (see docs/specs/owasp2025/A05-injection.md) -> phloop
+2026-06-24 17:46 [ok] For the personal_hacker project: Implement spec A06:2025 — Insecure Design (see docs/specs/owasp2025/A06-insecure-design.md) -> phloop
+2026-06-24 17:57 [ok] For the personal_hacker project: Implement spec A07:2025 — Authentication Failures (see docs/specs/owasp2025/A07-authentication-failures.md) -> phloop
+2026-06-24 18:07 [ok] For the personal_hacker project: Implement spec A08:2025 — Software or Data Integrity Failures (see docs/specs/owasp2025/A08-data-integrity-failures.md) -> phloop
+2026-06-24 18:16 [ok] For the personal_hacker project: Implement spec A09:2025 — Security Logging and Alerting Failures (see docs/specs/owasp2025/A09-logging-and-alerting-failures.md) -> phloop
+2026-06-24 18:34 [ok] For the personal_hacker project: Implement spec A10:2025 — Mishandling of Exceptional Conditions (see docs/specs/owasp2025/A10-exceptional-conditions.md) -> phloop
+2026-06-24 22:37 [ok] For the two_streams project: Fix batch TTFT: use Ollama stream internally to capture first-token time, buffer tokens, return single JSON response so TTFT != TTLT -> masterloop (sonnet)
+2026-06-24 22:39 [ok] For the two_streams project: Add real multi-turn context: extend ChatRequest with history list, build concatenated prompt on backend, send panel message history with each frontend request -> masterloop (sonnet)
+2026-06-24 22:40 [ok] For the two_streams project: Fix streaming error visibility: validate Ollama connection before returning StreamingResponse so pre-stream errors get proper HTTP status; emit SSE error events for mid-stream failures -> masterloop (sonnet)
+2026-06-24 22:41 [ok] For the two_streams project: Add batch endpoint error handling: catch httpx.TimeoutException/HTTPStatusError/ConnectError and raise HTTPException with clean JSON detail instead of raw 500 tracebacks -> masterloop (sonnet)
+2026-06-24 22:42 [ok] For the two_streams project: Fix VRAM peak tracking: remove the peak=0 race-condition reset, track peak as session high-water mark, add explicit reset button in header -> masterloop (sonnet)
+2026-06-24 22:45 [ok] For the two_streams project: Mark aborted streams: set truncated=true on partial messages when AbortError fires, render [interrupted] label with dimming, skip truncated messages in history assembly -> masterloop (sonnet)
+2026-06-24 22:46 [ok] For the two_streams project: Add panel count change confirmation: show inline confirm/cancel banner before wiping history when any panel has messages; immediate change only when panels are empty -> masterloop (sonnet)
+2026-06-24 22:48 [ok] For the two_streams project: Add runtime model selection: /models endpoint proxies Ollama /api/tags, frontend fetches on mount and renders header selector, selected model sent per request -> masterloop (sonnet)
+2026-06-24 22:50 [ok] For the two_streams project: Add per-panel prompt prefix: collapsible textarea in each panel header prepended to shared message, independent per panel, not shown in chat history -> masterloop (sonnet)
+2026-06-24 22:51 [ok] For the two_streams project: Make CORS configurable: read CORS_ORIGINS from .env (default *), fix allow_credentials=True+wildcard violation, document in .env.example -> masterloop (sonnet)
+2026-06-25 00:58 [ok] critique mockups -> CRITIQUE_SPEC.md
+2026-06-25 00:59 [ok] critique triptris -> CRITIQUE_SPEC.md
+2026-06-25 01:00 [ok] critique sim_digrading -> CRITIQUE_SPEC.md
+2026-06-25 01:00 [ok] critique context_window -> CRITIQUE_SPEC.md
+2026-06-25 01:00 [ok] critique personal_hacker -> CRITIQUE_SPEC.md
+2026-06-25 01:01 [ok] critique tuning -> CRITIQUE_SPEC.md
+2026-06-25 01:01 [ok] critique skills_description -> CRITIQUE_SPEC.md
+2026-06-25 01:01 [ok] critique devin-session -> CRITIQUE_SPEC.md
+2026-06-25 01:03 [ok] critique slides2video -> CRITIQUE_SPEC.md
+2026-06-25 01:03 [ok] critique devin_tutorials -> CRITIQUE_SPEC.md
+2026-06-25 01:03 [ok] critique tutorials -> CRITIQUE_SPEC.md
+2026-06-25 01:04 [ok] critique two_streams -> CRITIQUE_SPEC.md
+2026-06-25 01:05 [ok] critique stock-agents -> CRITIQUE_SPEC.md
+2026-06-25 01:05 [ok] critique projects_landing -> CRITIQUE_SPEC.md
+2026-06-25 01:06 [ok] critique key_manager -> CRITIQUE_SPEC.md
+2026-06-25 01:06 [ok] critique wikimania -> CRITIQUE_SPEC.md
+2026-06-25 01:08 [ok] critique research_papers -> CRITIQUE_SPEC.md
+2026-06-25 01:08 [ok] critique last_second_usage -> CRITIQUE_SPEC.md
+2026-06-25 01:11 [ok] critique devin-session -> CRITIQUE_SPEC_2.md
+2026-06-25 01:11 [ok] critique tutorials -> CRITIQUE_SPEC_2.md
+2026-06-25 01:11 [ok] critique skills_description -> CRITIQUE_SPEC_2.md
+2026-06-25 01:11 [ok] critique projects_landing -> CRITIQUE_SPEC_2.md
+2026-06-25 01:13 [ok] critique tutorials -> CRITIQUE_SPEC_3.md
+2026-06-25 01:13 [ok] critique devin-session -> CRITIQUE_SPEC_3.md
+2026-06-25 01:14 [ok] critique skills_description -> CRITIQUE_SPEC_3.md
+2026-06-25 01:15 [ok] critique projects_landing -> CRITIQUE_SPEC_3.md
+2026-06-25 01:17 [ok] critique devin-session -> CRITIQUE_SPEC_4.md
+2026-06-25 01:17 [ok] critique projects_landing -> CRITIQUE_SPEC_4.md
+2026-06-25 01:17 [ok] critique tutorials -> CRITIQUE_SPEC_4.md
+2026-06-25 01:18 [ok] critique skills_description -> CRITIQUE_SPEC_4.md
+2026-06-25 01:19 [ok] critique two_streams -> CRITIQUE_SPEC_2.md
+2026-06-25 01:19 [ok] critique research_papers -> CRITIQUE_SPEC_2.md
+2026-06-25 01:20 [ok] critique devin_tutorials -> CRITIQUE_SPEC_2.md
+2026-06-25 01:21 [ok] critique two_streams -> CRITIQUE_SPEC_3.md
+2026-06-25 01:22 [ok] critique research_papers -> CRITIQUE_SPEC_3.md
+2026-06-25 01:23 [ok] critique two_streams -> CRITIQUE_SPEC_4.md
+2026-06-25 01:23 [ok] critique devin_tutorials -> CRITIQUE_SPEC_3.md
+2026-06-25 01:23 [ok] critique stock-agents -> CRITIQUE_SPEC_2.md
+2026-06-25 01:25 [ok] critique wikimania -> CRITIQUE_SPEC_2.md
+2026-06-25 01:26 [ok] critique research_papers -> CRITIQUE_SPEC_4.md
+2026-06-25 01:27 [ok] critique stock-agents -> CRITIQUE_SPEC_3.md
+2026-06-25 01:28 [ok] critique devin_tutorials -> CRITIQUE_SPEC_4.md
+2026-06-25 01:30 [ok] critique stock-agents -> CRITIQUE_SPEC_4.md
+2026-06-25 01:31 [ok] critique last_second_usage -> CRITIQUE_SPEC_2.md
+2026-06-25 01:37 [ok] critique last_second_usage -> CRITIQUE_SPEC_3.md
+2026-06-25 01:40 [ok] critique last_second_usage -> CRITIQUE_SPEC_4.md
+2026-06-25 15:15 [ok] critique triptris -> CRITIQUE_SPEC_2.md
+2026-06-25 15:18 [ok] critique triptris -> CRITIQUE_SPEC_3.md
+2026-06-25 15:22 [ok] critique triptris -> CRITIQUE_SPEC_4.md
+2026-06-25 15:25 [ok] critique tuning -> CRITIQUE_SPEC_2.md
+2026-06-25 15:29 [ok] critique tuning -> CRITIQUE_SPEC_3.md
+2026-06-25 15:36 [ok] critique tuning -> CRITIQUE_SPEC_4.md
+2026-06-25 15:39 [ok] critique wikimania -> CRITIQUE_SPEC_3.md
+2026-06-25 15:42 [ok] critique wikimania -> CRITIQUE_SPEC_4.md
+2026-06-25 15:50 [ok] pptx triptris
+2026-06-25 15:51 [ok] pptx research_papers
+2026-06-25 15:53 [ok] pptx slides2video
