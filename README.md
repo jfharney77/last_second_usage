@@ -75,6 +75,25 @@ python3 last_second.py run-one copilot
 
 # Run with full permissions (ideas execute shell commands without prompts):
 CLAUDE_FLAGS="--dangerously-skip-permissions" python3 last_second.py run-one
+
+# Pin the model for this run (works on any command; overrides CLAUDE_MODEL):
+python3 last_second.py run-one --model sonnet
+python3 last_second.py --model opus watch
+```
+
+### Choose which model implements the ideas
+
+Runs use the Claude Code CLI's default model unless you pin one — set it
+persistently with `CLAUDE_MODEL`, or per-invocation with the `--model` flag:
+
+```bash
+# Persistent default for all runs (e.g. in your shell profile or cron line):
+CLAUDE_MODEL=sonnet python3 last_second.py watch
+
+# One-off override (accepted by any command, including check / run-one / watch):
+python3 last_second.py check --model haiku
+python3 last_second.py run-one copilot --model gpt-5   # value form
+python3 last_second.py run-one --model=opus            # equals form
 ```
 
 ### Validate and inspect the queue
@@ -358,6 +377,8 @@ Add ideas by appending lines to `ideas.txt` (top idea runs first). Each run:
 | `IDEA_MIN_LENGTH` | `10` | Reject ideas shorter than this many characters |
 | `IDEA_MAX_LENGTH` | `2000` | Reject ideas longer than this many characters |
 | `CLAUDE_FLAGS` | `--permission-mode acceptEdits` | Extra flags for `claude -p` |
+| `CLAUDE_MODEL` | _(empty)_ | Model for Claude runs (`opus` / `sonnet` / `haiku`, or a full id like `claude-opus-4-8`); empty uses the CLI default. The `--model` flag overrides it |
+| `COPILOT_MODEL` | _(empty)_ | Model for Copilot runs; empty uses the Copilot CLI default |
 | `COPILOT_ENABLED` | `0` | `1` also monitors GitHub Copilot |
 | `COPILOT_THRESHOLD_MINUTES` | `1440` | Activate when ≤ this many minutes remain before Copilot's monthly reset |
 | `COPILOT_MAX_USAGE_PERCENT` | `=MAX_USAGE_PERCENT` | Don't spend Copilot quota past this |

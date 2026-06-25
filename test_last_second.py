@@ -1893,3 +1893,59 @@ def test_estimate_tokens_basic():
 
 def test_estimate_tokens_minimum():
     assert ls._estimate_tokens("") == 1
+
+
+# ---------- model selection (CLAUDE_MODEL / COPILOT_MODEL / --model) ----------
+
+def test_model_args_empty_is_no_flag():
+    assert ls._model_args("") == []
+
+
+def test_model_args_pins_model():
+    assert ls._model_args("opus") == ["--model", "opus"]
+
+
+def test_claude_build_cmd_omits_model_by_default(monkeypatch):
+    monkeypatch.setattr(ls, "find_tool", lambda name: f"/usr/bin/{name}")
+    monkeypatch.setattr(ls, "CLAUDE_MODEL", "")
+    cmd = ls.CLAUDE_PROVIDER.build_cmd("do a thing")
+    assert "--model" not in cmd
+
+
+def test_claude_build_cmd_injects_pinned_model(monkeypatch):
+    monkeypatch.setattr(ls, "find_tool", lambda name: f"/usr/bin/{name}")
+    monkeypatch.setattr(ls, "CLAUDE_MODEL", "sonnet")
+    cmd = ls.CLAUDE_PROVIDER.build_cmd("do a thing")
+    assert cmd[cmd.index("--model") + 1] == "sonnet"
+
+
+def test_copilot_build_cmd_injects_pinned_model(monkeypatch):
+    # The copilot CLI may not be installed, so stub the tool lookup.
+    monkeypatch.setattr(ls, "find_tool", lambda name: f"/usr/bin/{name}")
+    monkeypatch.setattr(ls, "COPILOT_MODEL", "gpt-5")
+    cmd = ls.COPILOT_PROVIDER.build_cmd("do a thing")
+    assert cmd[cmd.index("--model") + 1] == "gpt-5"
+
+
+def test_pop_flag_value_space_form():
+    argv = ["run-one", "--model", "opus", "copilot"]
+    assert ls._pop_flag_value(argv, "--model") == "opus"
+    assert argv == ["run-one", "copilot"]  # provider positional preserved
+
+
+def test_pop_flag_value_equals_form():
+    argv = ["check", "--model=haiku"]
+    assert ls._pop_flag_value(argv, "--model") == "haiku"
+    assert argv == ["check"]
+
+
+def test_pop_flag_value_absent():
+    argv = ["watch"]
+    assert ls._pop_flag_value(argv, "--model") is None
+    assert argv == ["watch"]
+
+
+def test_pop_flag_value_trailing_without_value():
+    argv = ["status", "--model"]
+    assert ls._pop_flag_value(argv, "--model") is None
+    assert argv == ["status"]

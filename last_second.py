@@ -74,6 +74,10 @@ Trigger conditions (env-overridable):
                                       concurrently per check (1 = sequential)
     CHECK_INTERVAL     default 60   - watch-mode polling interval (seconds)
     CLAUDE_FLAGS       default "--permission-mode acceptEdits"
+    CLAUDE_MODEL       default ""   - model for Claude runs (e.g. opus / sonnet /
+                                      haiku, or a full id); empty = CLI default.
+                                      The `--model <name>` CLI flag overrides it.
+    COPILOT_MODEL      default ""   - model for Copilot runs; empty = CLI default
 
 Idea input validation (pre-checks an idea before it is executed):
     VALIDATE_IDEAS     default 1    - 0 disables run-time enforcement entirely.
@@ -254,6 +258,11 @@ IDEA_MAX_LENGTH = int(os.getenv("IDEA_MAX_LENGTH", "2000"))  # guards against a 
 # a few minutes of staleness is harmless and saves scanning ~30+ blocks each poll.
 AUTO_LIMIT_TTL = int(os.getenv("AUTO_LIMIT_TTL", "600"))
 CLAUDE_FLAGS = os.getenv("CLAUDE_FLAGS", "--permission-mode acceptEdits").split()
+# Model to run ideas on. Empty (the default) lets the Claude Code CLI pick its
+# configured default model; set e.g. CLAUDE_MODEL=opus / sonnet / haiku, or a
+# full id like claude-opus-4-8, to pin it. The `--model <name>` CLI flag
+# overrides this for a single invocation.
+CLAUDE_MODEL = os.getenv("CLAUDE_MODEL", "").strip()
 
 # ---------- run-completion notifier (optional webhook / Slack) ----------
 # When WEBHOOK_URL is set, every finished run POSTs a small JSON payload
@@ -331,6 +340,9 @@ COPILOT_USAGE_FILE = Path(os.getenv("COPILOT_USAGE_FILE", str(BASE_DIR / ".copil
 COPILOT_USAGE_CMD = os.getenv("COPILOT_USAGE_CMD", "").strip()  # optional shell cmd printing usage JSON
 COPILOT_BIN = os.getenv("COPILOT_BIN", "copilot")  # GitHub Copilot CLI binary
 COPILOT_FLAGS = os.getenv("COPILOT_FLAGS", "--allow-all-tools").split()
+# Model for Copilot runs; empty uses the Copilot CLI default. The shared
+# `--model` CLI flag overrides this too.
+COPILOT_MODEL = os.getenv("COPILOT_MODEL", "").strip()
 
 # ---------- multi-provider fallback (optional; off unless FALLBACK_ENABLED set) ----------
 # A rate-limit or server (5xx) failure on the primary provider is transient and
@@ -1800,6 +1812,11 @@ class Provider:
     reset_of: Callable[[dict], "dt.datetime | None"]  # (meta) -> window reset time
 
 
+def _model_args(model: str) -> list:
+    """`--model <name>` when a model is pinned, else nothing (CLI default)."""
+    return ["--model", model] if model else []
+
+
 CLAUDE_PROVIDER = Provider(
     name="claude", label="Claude Code",
     output_name="claude_output.md", error_name="claude_error.log",
@@ -1807,7 +1824,8 @@ CLAUDE_PROVIDER = Provider(
     threshold_minutes=THRESHOLD_MINUTES, max_usage_percent=MAX_USAGE_PERCENT,
     backoff_file=BACKOFF_FILE,
     get_window=lambda: get_window(),
-    build_cmd=lambda idea: [find_tool("claude"), "-p", IDEA_PROMPT.format(idea=idea), *CLAUDE_FLAGS],
+    build_cmd=lambda idea: [find_tool("claude"), "-p", IDEA_PROMPT.format(idea=idea),
+                            *_model_args(CLAUDE_MODEL), *CLAUDE_FLAGS],
     reset_of=lambda meta: _parse_iso(meta.get("endTime")),
 )
 
@@ -1818,7 +1836,8 @@ COPILOT_PROVIDER = Provider(
     threshold_minutes=COPILOT_THRESHOLD_MINUTES, max_usage_percent=COPILOT_MAX_USAGE_PERCENT,
     backoff_file=COPILOT_BACKOFF_FILE,
     get_window=lambda: get_copilot_window(),
-    build_cmd=lambda idea: [find_tool(COPILOT_BIN), "-p", IDEA_PROMPT.format(idea=idea), *COPILOT_FLAGS],
+    build_cmd=lambda idea: [find_tool(COPILOT_BIN), "-p", IDEA_PROMPT.format(idea=idea),
+                            *_model_args(COPILOT_MODEL), *COPILOT_FLAGS],
     reset_of=lambda meta: _parse_iso(meta.get("reset_at")),
 )
 
@@ -3146,7 +3165,35 @@ def cmd_discord() -> None:
     client.run(DISCORD_BOT_TOKEN)
 
 
+def _pop_flag_value(argv: list, flag: str) -> "str | None":
+    """Remove `--flag value` or `--flag=value` from argv (in place), return value."""
+    for i, a in enumerate(argv):
+        if a == flag:
+            if i + 1 < len(argv):
+                val = argv[i + 1]
+                del argv[i:i + 2]
+                return val
+            del argv[i]
+            return None
+        if a.startswith(flag + "="):
+            val = a.split("=", 1)[1]
+            del argv[i]
+            return val
+    return None
+
+
 def main() -> None:
+    global CLAUDE_MODEL, COPILOT_MODEL
+    # A `--model <name>` flag anywhere in the args pins the model for this run
+    # (both providers), overriding CLAUDE_MODEL/COPILOT_MODEL. Strip it before the
+    # positional command parsing below ever sees it.
+    _rest = sys.argv[1:]
+    _model = _pop_flag_value(_rest, "--model")
+    if _model is not None:
+        CLAUDE_MODEL = _model
+        COPILOT_MODEL = _model
+        sys.argv = [sys.argv[0], *_rest]
+
     cmd = sys.argv[1] if len(sys.argv) > 1 else "status"
     if cmd == "status":
         cmd_status()
