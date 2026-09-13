@@ -2304,3 +2304,252 @@ def test_parallel_batch_never_exceeds_the_block_budget(mock_ccusage, state_files
 
     ls.process_provider(ls.CLAUDE_PROVIDER)
     assert len(launched) == 2
+
+
+# ---------- ideas/ store (improvement 3) ----------
+
+@pytest.fixture
+def store(monkeypatch, tmp_path, state_files):
+    """An enabled, empty ideas/ store with every state file in tmp."""
+    ideas_dir = tmp_path / "ideas"
+    ideas_dir.mkdir()
+    monkeypatch.setattr(ls, "IDEAS_DIR", ideas_dir)
+    monkeypatch.setattr(ls, "RUNS_DIR", tmp_path / "runs")
+    project = tmp_path / "project"
+    project.mkdir()
+    return types.SimpleNamespace(dir=ideas_dir, project=project, files=state_files)
+
+
+def test_store_file_roundtrips_through_format_and_parse(store):
+    idea = ls.Idea(id="0001-x", text="Build x [timeout=5m]", dir=str(store.project),
+                   goal="make x", status="failed", attempts=2, last_error="exit-1",
+                   created="2026-09-01T10:00:00", order=3,
+                   history=[(7, "2026-09-01 10:00 [exit-1] Build x -> run-1")])
+    parsed = ls.parse_idea_file(ls.format_idea(idea))
+    assert parsed == idea
+
+
+def test_store_queue_pop_requeue_and_done(store):
+    for n in ("one", "two"):
+        ls.save_idea(ls.new_idea(f"idea {n}", dir=str(store.project), goal="g"))
+    lines = ls.pending_ideas()
+    assert [ls.parse_idea_target(line)[0] for line in lines] == ["idea one", "idea two"]
+    assert all("[id=" in line and "[dir=" in line for line in lines)
+
+    popped = ls.pop_ready_idea()
+    assert ls.get_idea(ls.idea_id_of(popped)).status == "running"
+    assert len(ls.pending_ideas()) == 1
+
+    ls.requeue_idea_bottom(popped)
+    assert ls.parse_idea_target(ls.pending_ideas()[-1])[0] == "idea one"
+
+    popped = ls.pop_ready_idea()
+    ls.mark_done("idea two", "ok", Path("run-2"), queue_line=popped)
+    done = ls.get_idea(ls.idea_id_of(popped))
+    assert done.status == "done" and done.completed
+    # ideas_done.txt is generated from the store.
+    assert store.files["DONE_FILE"].read_text().strip().endswith("[ok] idea two -> run-2")
+
+
+def test_store_absorbs_lines_appended_to_ideas_txt(store):
+    store.files["IDEAS_FILE"].write_text(
+        f"# comment stays\nnew idea from the dashboard [dir={store.project}] [goal=g]\n")
+    lines = ls.pending_ideas()
+    assert len(lines) == 1
+    idea = ls.get_idea(ls.idea_id_of(lines[0]))
+    assert idea.dir == str(store.project) and idea.goal == "g"
+    assert store.files["IDEAS_FILE"].read_text() == "# comment stays\n"
+
+
+def test_store_auto_parks_after_repeated_failures(store, monkeypatch):
+    monkeypatch.setattr(ls, "AUTO_PARK_AFTER", 3)
+    ls.save_idea(ls.new_idea("flaky idea", dir=str(store.project), goal="g"))
+    # The statuses run_idea records for a retried error; retries stay pending.
+    statuses = ["error-requeued (1/5, backoff 1s)", "error-requeued (2/5, backoff 1s)",
+                "error-requeued (3/5, backoff 1s)"]
+    for attempt, status in enumerate(statuses):
+        line = ls.pop_ready_idea()
+        assert line is not None, f"attempt {attempt} found nothing to run"
+        ls.requeue_idea_bottom(line)                       # what schedule_retry does
+        ls.mark_done("flaky idea", status, Path(f"run-{attempt}"), queue_line=line)
+    idea = ls.load_ideas()[0]
+    assert idea.status == "parked"
+    assert "auto-parked after 3" in idea.last_error
+    assert ls.pending_ideas() == []                        # it stops consuming quota
+
+
+def test_store_refused_idea_is_parked_not_lost(store, monkeypatch):
+    monkeypatch.setattr(ls, "DESKTOP_NOTIFY", False)
+    monkeypatch.setattr(ls, "WEBHOOK_URL", "")
+    monkeypatch.setattr(ls, "REQUIRE_IDEA_TARGET", True)
+    ls.save_idea(ls.new_idea("an idea with no directory at all"))
+    line = ls.pop_ready_idea()
+    assert ls.run_idea(ls.CLAUDE_PROVIDER, line, 30) == "no-target"
+    idea = ls.load_ideas()[0]
+    assert idea.status == "parked"
+    assert "no target directory" in idea.last_error
+
+
+def test_store_commands_add_park_retry_list(store, capsys):
+    assert ls.cmd_add(["ship it", "--dir", str(store.project), "--goal", "ship"]) == 0
+    assert ls.cmd_add(["no dir here", "--goal", "x"]) == 1      # refused at the door
+    idea = ls.load_ideas()[0]
+    assert ls.cmd_park([idea.id, "--reason", "later"]) == 0
+    assert ls.get_idea(idea.id).status == "parked"
+    assert ls.cmd_retry([idea.id]) == 0
+    again = ls.get_idea(idea.id)
+    assert again.status == "pending" and again.attempts == 0 and again.last_error == ""
+    assert ls.cmd_list([]) == 0
+    out = capsys.readouterr().out
+    assert "pending: 1" in out and idea.id in out
+
+
+def test_status_reports_queue_state_from_the_store(store, mock_ccusage, monkeypatch, capsys):
+    monkeypatch.setattr(ls, "COPILOT_ENABLED", False)
+    ls.save_idea(ls.new_idea("declared", dir=str(store.project), goal="g"))
+    ls.save_idea(ls.new_idea("undeclared idea"))
+    parked = ls.new_idea("parked idea", status="parked")
+    ls.save_idea(parked)
+    mock_ccusage(stdout=_blocks_payload([]))
+    ls.cmd_status()
+    out = capsys.readouterr().out
+    assert "Idea store" in out
+    assert "pending 2" in out and "parked 1" in out
+    assert "1 pending idea(s) lack dir/goal" in out
+
+
+def _load_migrator():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location(
+        "migrate_ideas", Path(__file__).parent / "scripts" / "migrate_ideas.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_migration_round_trips_and_preserves_originals(tmp_path, monkeypatch):
+    src = tmp_path / "legacy"
+    src.mkdir()
+    done = ("2026-06-12 01:18 [ok] Write a CSV tool -> 20260612-011626-write\n"
+            "2026-06-12 16:55 [exit-1] Build a timer -> 20260612-165512-build\n"
+            "2026-06-12 16:56 [exit-1] Build a timer -> 20260612-165601-build\n"
+            "2026-06-13 02:53 [ok] no arrow on this legacy line\n"
+            "2026-06-13 02:53 [ok] Build a timer -> 20260613-x (sonnet)\n"
+            "2026-06-14 01:00 [limit-requeued] Big review -> 20260614-big\n")
+    files = {
+        "ideas.txt": "# header\nqueued one [dir=/tmp] [goal=g]\n",
+        "ideas_C.txt": "\n", "ideas_tutorials.txt": "queued two\n",
+        "ideas_done.txt": done,
+        ".idea_retries.json": json.dumps({"Only in retries": 2}),
+    }
+    for name, body in files.items():
+        (src / name).write_text(body)
+    before = {p.name: p.read_bytes() for p in src.iterdir()}
+    monkeypatch.setattr(ls, "IDEAS_DIR", tmp_path / "unused")
+
+    mig = _load_migrator()
+    out = tmp_path / "ideas"
+    assert mig.main(["--src", str(src), "--out", str(out)]) == 0
+    assert {p.name: p.read_bytes() for p in src.iterdir() if p.is_file()} == before
+
+    monkeypatch.setattr(ls, "IDEAS_DIR", out)
+    by_text = {i.text: i for i in ls.load_ideas()}
+    assert ls.render_done_log() == done                       # byte-for-byte
+    assert by_text["Write a CSV tool"].status == "done"
+    assert by_text["Build a timer"].status == "done"
+    assert len(by_text["Build a timer"].history) == 3
+    assert by_text["Big review"].status == "parked"
+    assert by_text["Only in retries"].attempts == 2
+    assert by_text["queued one"].status == "pending"
+    assert by_text["queued one"].dir == "/tmp"
+    assert by_text["queued two"].status == "pending"
+    # A second run refuses to overwrite; verify-only still passes.
+    assert mig.main(["--src", str(src), "--out", str(out)]) == 1
+    assert mig.main(["--src", str(src), "--out", str(out), "--verify-only"]) == 0
+
+
+# ---------- run records and report (improvement 4) ----------
+
+def test_run_idea_records_duration_diff_and_summary(run_idea_env, monkeypatch):
+    monkeypatch.setattr(ls, "REQUIRE_IDEA_TARGET", True)
+    monkeypatch.setattr(ls, "DESKTOP_NOTIFY", False)
+    project = run_idea_env / "project"
+    monkeypatch.setattr(ls, "_git_snapshot", lambda d: "abc123")
+    monkeypatch.setattr(ls, "_in_git_repo", lambda d: True)
+
+    def fake_git(args, cwd):
+        if args[0] == "diff":
+            return " 3 files changed, 40 insertions(+), 2 deletions(-)\n"
+        return "new_file.py\n"
+
+    monkeypatch.setattr(ls, "_git", fake_git)
+    monkeypatch.setattr(ls.subprocess, "run",
+                        lambda cmd, **kw: _proc(stdout="Working...\nAdded a CLI with tests.\n"))
+    assert ls.run_idea(ls.CLAUDE_PROVIDER, _decl("build a cli", project), 30) == "ok"
+
+    (rec,) = ls.load_run_records()
+    assert rec["status"] == "ok" and rec["ok"] is True
+    assert rec["files_changed"] == 3 and rec["insertions"] == 40 and rec["deletions"] == 2
+    assert rec["untracked"] == 1
+    assert rec["summary"] == "Added a CLI with tests."
+    assert rec["dir"] == str(project.resolve())
+    assert rec["duration_s"] >= 0
+
+
+def test_token_patches_merge_into_records(monkeypatch):
+    for run in ("r1", "r2"):
+        ls.record_run(f"idea {run}", "claude", "ok", Path(run), 1.0, None, "", None)
+    ls.attribute_tokens(["r1", "r2"], 1000)
+    records = {r["run"]: r for r in ls.load_run_records()}
+    assert records["r1"]["tokens"] == 500 and records["r2"]["tokens"] == 500
+
+
+def test_report_summarizes_the_period(monkeypatch, capsys):
+    now = dt.datetime.now(dt.timezone.utc)
+    rows = [
+        {"run": "a", "idea_id": "0001-good", "status": "ok", "ok": True, "files_changed": 4,
+         "insertions": 10, "deletions": 1, "untracked": 0, "duration_s": 60, "tokens": 100},
+        {"run": "b", "idea_id": "0002-bad", "status": "exit-1", "ok": False, "duration_s": 30},
+        {"run": "c", "idea_id": "0002-bad", "status": "timeout-gaveup", "ok": False, "duration_s": 30},
+        {"run": "d", "idea_id": "0003-refused", "status": "no-target", "ok": False},
+    ]
+    old = {"run": "z", "idea_id": "0009-old", "status": "ok", "ok": True,
+           "finished_at": (now - dt.timedelta(days=90)).isoformat()}
+    with ls.RUN_RECORDS_FILE.open("w") as f:
+        for row in rows:
+            f.write(json.dumps({**row, "finished_at": now.isoformat()}) + "\n")
+        f.write(json.dumps(old) + "\n")
+
+    rep = ls.build_report(ls.parse_period("30d"))
+    assert rep["runs"] == 3                        # refused + out-of-window excluded
+    assert rep["ideas_attempted"] == 2
+    assert rep["success_rate"] == pytest.approx(1 / 3)
+    assert rep["productive_runs"] == 1
+    assert rep["files_changed"] == 4
+    assert [a["idea_id"] for a in rep["consistently_failing"]] == ["0002-bad"]
+
+    assert ls.cmd_report(["--last", "30d"]) == 0
+    out = capsys.readouterr().out
+    assert "Success rate" in out and "0002-bad" in out
+    assert ls.cmd_report(["--last", "soon"]) == 2
+
+
+def test_parse_period():
+    assert ls.parse_period("30d") == dt.timedelta(days=30)
+    assert ls.parse_period("12h") == dt.timedelta(hours=12)
+    assert ls.parse_period("2w") == dt.timedelta(weeks=2)
+    with pytest.raises(ValueError):
+        ls.parse_period("30")
+
+
+def test_report_falls_back_to_the_done_log(state_files):
+    today = dt.datetime.now().strftime("%Y-%m-%d %H:%M")
+    state_files["DONE_FILE"].write_text(
+        f"{today} [ok] shipped thing -> run-a\n"
+        f"{today} [exit-1] broken thing -> run-b\n"
+        f"{today} [exit-1] broken thing\n"
+        f"{today} [limit-requeued] never ran -> run-c\n")
+    rep = ls.build_report(ls.parse_period("7d"))
+    assert rep["source"] == "done-log"
+    assert rep["runs"] == 3 and rep["ok"] == 1
+    assert [a["idea"] for a in rep["consistently_failing"]] == ["broken thing"]

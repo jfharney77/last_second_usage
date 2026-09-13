@@ -38,6 +38,12 @@ Commands:
     datadog-test        Push a metrics snapshot to Datadog (verify DATADOG_API_KEY).
     copilot-usage       Validate/explain the Copilot usage source (setup doctor).
     discord             Run the Discord control bot (drive commands from a channel).
+    list [--status S] [--all]   Show the ideas/ store (pending/running/failed/parked).
+    add TEXT --dir PATH --goal TEXT   Queue an idea in the ideas/ store.
+    park ID [--reason TEXT]     Take an idea out of rotation.
+    retry ID [--dir PATH] [--goal TEXT]   Requeue a failed/parked idea (resets attempts).
+    report [--last 30d] [--json]  What spent quota produced: success rate, diff
+                        volume, consistently failing ideas.
 
 Saved run presets (the `presets` command):
     presets list              List saved presets.
@@ -1158,6 +1164,8 @@ _FILE_LOCK = threading.RLock()
 
 
 def pending_ideas() -> list[str]:
+    if store_enabled():
+        return [i.queue_line() for i in _pending_store_ideas()]
     if not IDEAS_FILE.exists():
         return []
     return [ln.strip() for ln in IDEAS_FILE.read_text().splitlines()
@@ -1166,6 +1174,8 @@ def pending_ideas() -> list[str]:
 
 def pop_idea() -> str | None:
     """Remove and return the first pending idea, preserving comments."""
+    if store_enabled():
+        return _store_pop(skip_backed_off=False)
     with _FILE_LOCK:
         if not IDEAS_FILE.exists():
             return None
@@ -1181,6 +1191,8 @@ def pop_idea() -> str | None:
 
 def requeue_idea(idea: str) -> None:
     """Put an idea back at the top of the queue (it never really ran)."""
+    if store_enabled():
+        return _store_requeue(idea, top=True)
     with _FILE_LOCK:
         existing = IDEAS_FILE.read_text() if IDEAS_FILE.exists() else ""
         IDEAS_FILE.write_text(idea + "\n" + existing)
@@ -1188,6 +1200,8 @@ def requeue_idea(idea: str) -> None:
 
 def requeue_idea_bottom(idea: str) -> None:
     """Put an idea back at the bottom so it doesn't block the rest of the queue."""
+    if store_enabled():
+        return _store_requeue(idea, top=False)
     with _FILE_LOCK:
         existing = IDEAS_FILE.read_text() if IDEAS_FILE.exists() else ""
         if existing and not existing.endswith("\n"):
@@ -1336,6 +1350,8 @@ def pop_ready_idea(now: "dt.datetime | None" = None) -> "str | None":
     preserving comments and the relative order of backed-off ideas. Returns None
     when the queue is empty or every pending idea is still backed off."""
     now = now or dt.datetime.now(dt.timezone.utc)
+    if store_enabled():
+        return _store_pop(skip_backed_off=True, now=now)
     with _FILE_LOCK:
         if not IDEAS_FILE.exists():
             return None
@@ -1383,7 +1399,7 @@ def parse_idea_target(idea: str) -> "tuple[str, str | None, str | None]":
     g = _IDEA_GOAL_RE.search(idea)
     if g:
         goal = g.group(1).strip()
-    clean = _IDEA_GOAL_RE.sub("", _IDEA_TARGET_RE.sub("", idea))
+    clean = _IDEA_ID_RE.sub("", _IDEA_GOAL_RE.sub("", _IDEA_TARGET_RE.sub("", idea)))
     return re.sub(r"\s{2,}", " ", clean).strip(), raw_dir, goal
 
 
@@ -1421,6 +1437,420 @@ def idea_target(idea: str) -> dict:
         error = "no goal declared (add [goal=...])"
     return {"idea": clean, "raw_dir": raw_dir, "dir": path, "goal": goal,
             "error": error, "permission_mode": UNATTENDED_PERMISSION_MODE}
+
+
+# ---------- ideas/ store (one file per idea, with state) ----------
+#
+# The queue used to be spread over several ideas*.txt files, a done log and a
+# retry sidecar, so "what is pending, what failed, what shipped" needed manual
+# reconciliation. When IDEAS_DIR exists it is the single source of truth:
+#
+#   ideas/0007-build-a-thing.md
+#   ---
+#   id: 0007-build-a-thing
+#   dir: /home/me/projects/thing
+#   goal: a CLI that builds the thing
+#   status: pending            (pending | running | done | failed | parked)
+#   attempts: 0                (consecutive failed attempts; reset by success or `retry`)
+#   last_error:
+#   created: 2026-09-12T10:00:00
+#   completed:
+#   order: 7                   (queue position among pending ideas)
+#   ---
+#   Build the thing.
+#
+#   ## History
+#   000123 2026-09-12 10:05 [exit-1] Build the thing. -> 20260912-100001-build-the-thing
+#
+# History lines are the exact done-log lines, numbered globally, so
+# ideas_done.txt is *generated* from the store (render_done_log) and a migration
+# round-trips byte for byte. Without IDEAS_DIR the legacy ideas.txt queue is
+# used unchanged. With it, ideas.txt becomes an inbox: lines that other tools
+# (the dashboard, presets, auto-generation) append there are absorbed into the
+# store on the next read.
+
+IDEA_STATUSES = ("pending", "running", "done", "failed", "parked")
+IDEA_FIELDS = ("id", "dir", "goal", "status", "attempts", "last_error",
+               "created", "completed", "order")
+_IDEA_ID_RE = re.compile(r"\[\s*id\s*=\s*([A-Za-z0-9._-]+)\s*\]")
+_HISTORY_HEADER = "## History"
+_DONE_LINE_RE = re.compile(r"^(?P<ts>\d{4}-\d{2}-\d{2} \d{2}:\d{2}) \[(?P<status>[^\]]+)\] (?P<rest>.*)$")
+_DONE_TAIL_RE = re.compile(r"^(?P<idea>.*) -> (?P<dir>\S+)(?: \([^)]*\))?$")
+
+# Outcomes that say nothing about whether the idea itself works.
+_NOT_AN_ATTEMPT = ("limit-requeued", "no-target", "invalid")
+
+
+@dataclass
+class Idea:
+    id: str
+    text: str
+    dir: str = ""
+    goal: str = ""
+    status: str = "pending"
+    attempts: int = 0
+    last_error: str = ""
+    created: str = ""
+    completed: str = ""
+    order: float = 0
+    history: "list | None" = None      # [(seq, raw done-log line)]
+
+    @property
+    def path(self) -> Path:
+        return IDEAS_DIR / f"{self.id}.md"
+
+    def queue_line(self) -> str:
+        """The idea as a queue line: text plus the metadata annotations the
+        runner understands. [id=...] ties the line back to this file."""
+        parts = [self.text]
+        if self.dir:
+            parts.append(f"[dir={_annot(self.dir)}]")
+        if self.goal:
+            parts.append(f"[goal={_annot(self.goal)}]")
+        parts.append(f"[id={self.id}]")
+        return " ".join(parts)
+
+
+def _annot(value: str) -> str:
+    """A value safe inside a [key=value] annotation (no brackets, one line)."""
+    return " ".join(str(value).replace("[", "(").replace("]", ")").split())
+
+
+def _one_line(value) -> str:
+    return " ".join(str(value if value is not None else "").split())
+
+
+def store_enabled() -> bool:
+    return IDEAS_DIR.is_dir()
+
+
+def format_idea(idea: Idea) -> str:
+    lines = ["---"]
+    for key in IDEA_FIELDS:
+        value = getattr(idea, key)
+        if key == "order" and float(value).is_integer():
+            value = int(value)
+        lines.append(f"{key}: {_one_line(value)}".rstrip())
+    lines += ["---", idea.text, ""]
+    if idea.history:
+        lines.append(_HISTORY_HEADER)
+        lines += [f"{seq:06d} {raw}" for seq, raw in idea.history]
+    return "\n".join(lines) + "\n"
+
+
+def parse_idea_file(text: str, fallback_id: str = "") -> "Idea | None":
+    """Parse one ideas/*.md file; None when it has no frontmatter."""
+    if not text.startswith("---\n"):
+        return None
+    head, sep, body = text[4:].partition("\n---\n")
+    if not sep:
+        return None
+    meta = {}
+    for ln in head.splitlines():
+        key, _, value = ln.partition(":")
+        meta[key.strip()] = value.strip()
+    body, _, hist = body.partition("\n" + _HISTORY_HEADER + "\n")
+    history = []
+    for ln in hist.splitlines():
+        seq, _, raw = ln.partition(" ")
+        if seq.isdigit():
+            history.append((int(seq), raw))
+    try:
+        attempts = int(meta.get("attempts") or 0)
+    except ValueError:
+        attempts = 0
+    try:
+        order = float(meta.get("order") or 0)
+    except ValueError:
+        order = 0
+    status = meta.get("status") or "pending"
+    return Idea(id=meta.get("id") or fallback_id, text=body.strip(),
+                dir=meta.get("dir", ""), goal=meta.get("goal", ""),
+                status=status if status in IDEA_STATUSES else "parked",
+                attempts=attempts, last_error=meta.get("last_error", ""),
+                created=meta.get("created", ""), completed=meta.get("completed", ""),
+                order=order, history=history)
+
+
+def load_ideas() -> "list[Idea]":
+    """Every idea in the store, in id order."""
+    if not store_enabled():
+        return []
+    out = []
+    for path in sorted(IDEAS_DIR.glob("*.md")):
+        try:
+            idea = parse_idea_file(path.read_text(), fallback_id=path.stem)
+        except OSError:
+            continue
+        if idea is not None:
+            out.append(idea)
+    return out
+
+
+def save_idea(idea: Idea) -> None:
+    """Write one idea atomically (a crash mid-write never truncates a file)."""
+    IDEAS_DIR.mkdir(parents=True, exist_ok=True)
+    tmp = idea.path.with_suffix(".md.tmp")
+    tmp.write_text(format_idea(idea))
+    tmp.replace(idea.path)
+
+
+def get_idea(idea_id: str) -> "Idea | None":
+    path = IDEAS_DIR / f"{idea_id}.md"
+    if not path.is_file():
+        matches = [p for p in IDEAS_DIR.glob(f"{idea_id}*.md")] if store_enabled() else []
+        if len(matches) != 1:
+            return None
+        path = matches[0]
+    try:
+        return parse_idea_file(path.read_text(), fallback_id=path.stem)
+    except OSError:
+        return None
+
+
+def _next_idea_number(ideas: "list[Idea]") -> int:
+    nums = [int(i.id.split("-", 1)[0]) for i in ideas if i.id.split("-", 1)[0].isdigit()]
+    return (max(nums) + 1) if nums else 1
+
+
+def new_idea(text: str, dir: str = "", goal: str = "", *, ideas: "list | None" = None,
+             status: str = "pending", created: str = "") -> Idea:
+    """Build (not save) a new idea with the next free id, at the queue bottom.
+    Inline [dir=] / [goal=] annotations in `text` fill missing fields."""
+    ideas = load_ideas() if ideas is None else ideas
+    # [timeout=...] stays in the text (the runner strips it per run); the
+    # sandbox declaration moves into frontmatter.
+    clean, raw_dir, raw_goal = parse_idea_target(text)
+    num = _next_idea_number(ideas)
+    orders = [i.order for i in ideas if i.status == "pending"]
+    return Idea(id=f"{num:04d}-{slugify(parse_idea_runtime(clean)[0])}", text=clean,
+                dir=dir or raw_dir or "", goal=goal or raw_goal or "",
+                status=status, created=created or dt.datetime.now().isoformat(timespec="seconds"),
+                order=(max(orders) + 1) if orders else num, history=[])
+
+
+def idea_id_of(line: str) -> "str | None":
+    m = _IDEA_ID_RE.search(line or "")
+    return m.group(1) if m else None
+
+
+def absorb_inbox() -> "list[Idea]":
+    """Move idea lines appended to ideas.txt into the store (comments kept)."""
+    if not store_enabled() or not IDEAS_FILE.exists():
+        return []
+    with _FILE_LOCK:
+        lines = IDEAS_FILE.read_text().splitlines()
+        keep, fresh = [], []
+        for ln in lines:
+            stripped = ln.strip()
+            if stripped and not stripped.startswith("#"):
+                fresh.append(stripped)
+            else:
+                keep.append(ln)
+        if not fresh:
+            return []
+        ideas = load_ideas()
+        added = []
+        for line in fresh:
+            existing = get_idea(idea_id_of(line)) if idea_id_of(line) else None
+            if existing is not None:            # a store line pasted back: requeue it
+                existing.status = "pending"
+                save_idea(existing)
+                continue
+            idea = new_idea(line, ideas=ideas)
+            save_idea(idea)
+            ideas.append(idea)
+            added.append(idea)
+        IDEAS_FILE.write_text("\n".join(keep) + ("\n" if keep else ""))
+        return added
+
+
+def _pending_store_ideas() -> "list[Idea]":
+    absorb_inbox()
+    return sorted((i for i in load_ideas() if i.status == "pending"),
+                  key=lambda i: (i.order, i.id))
+
+
+def _find_for_line(line: str, ideas: "list[Idea] | None" = None) -> "Idea | None":
+    """The store idea a queue line (or its cleaned text) refers to."""
+    idea_id = idea_id_of(line)
+    if idea_id:
+        return get_idea(idea_id)
+    ideas = load_ideas() if ideas is None else ideas
+    text = parse_idea_target(parse_idea_runtime(line)[0])[0]
+    rank = {"running": 0, "pending": 1, "failed": 2, "parked": 3, "done": 4}
+    matches = sorted((i for i in ideas if parse_idea_runtime(i.text)[0] == text),
+                     key=lambda i: rank.get(i.status, 9))
+    return matches[0] if matches else None
+
+
+def _store_requeue(line: str, top: bool) -> None:
+    with _FILE_LOCK:
+        ideas = load_ideas()
+        idea = _find_for_line(line, ideas)
+        if idea is None:
+            idea = new_idea(line, ideas=ideas)
+        orders = [i.order for i in ideas if i.status == "pending" and i.id != idea.id]
+        idea.status = "pending"
+        if orders:
+            idea.order = (min(orders) - 1) if top else (max(orders) + 1)
+        save_idea(idea)
+
+
+def _store_pop(skip_backed_off: bool, now: "dt.datetime | None" = None) -> "str | None":
+    now = now or dt.datetime.now(dt.timezone.utc)
+    with _FILE_LOCK:
+        for idea in _pending_store_ideas():
+            line = idea.queue_line()
+            if skip_backed_off and idea_in_backoff(line, now):
+                continue
+            idea.status = "running"
+            save_idea(idea)
+            return line
+        return None
+
+
+def render_done_log(ideas: "list[Idea] | None" = None) -> str:
+    """ideas_done.txt, regenerated from the store's history lines."""
+    ideas = load_ideas() if ideas is None else ideas
+    entries = sorted((seq, raw) for i in ideas for seq, raw in (i.history or []))
+    return "".join(raw + "\n" for _seq, raw in entries)
+
+
+def _store_mark_done(idea_text: str, status: str, done_line: str, error: "str | None",
+                     queue_line: "str | None") -> None:
+    ideas = load_ideas()
+    idea = _find_for_line(queue_line or idea_text, ideas)
+    if idea is None:
+        idea = new_idea(idea_text, ideas=ideas, status="running")
+        ideas.append(idea)
+    seq = max((s for i in ideas for s, _ in (i.history or [])), default=0) + 1
+    idea.history = (idea.history or []) + [(seq, done_line)]
+    now = dt.datetime.now().isoformat(timespec="seconds")
+    if status == "ok":
+        idea.status, idea.attempts, idea.last_error, idea.completed = "done", 0, "", now
+    elif status == "no-target":
+        idea.status, idea.last_error = "parked", error or "no target directory/goal declared"
+    elif status == "limit-requeued":
+        idea.status = "pending"
+    else:
+        if status not in _NOT_AN_ATTEMPT:
+            idea.attempts += 1
+        idea.last_error = error or status
+        if "-requeued" not in status:
+            idea.status, idea.completed = "failed", now
+        # Improvement 4: an idea that keeps failing stops consuming quota.
+        if AUTO_PARK_AFTER > 0 and idea.attempts >= AUTO_PARK_AFTER:
+            idea.status = "parked"
+            idea.last_error = f"auto-parked after {idea.attempts} failed attempts (last: {status})"
+    save_idea(idea)
+    for i, existing in enumerate(ideas):
+        if existing.id == idea.id:
+            ideas[i] = idea
+    DONE_FILE.write_text(render_done_log(ideas))
+
+
+def store_counts(ideas: "list[Idea] | None" = None) -> dict:
+    ideas = load_ideas() if ideas is None else ideas
+    counts = {s: 0 for s in IDEA_STATUSES}
+    for i in ideas:
+        counts[i.status] = counts.get(i.status, 0) + 1
+    return counts
+
+
+# ---------- ideas/ store commands: list | add | park | retry ----------
+
+def cmd_list(argv: list) -> int:
+    if not store_enabled():
+        print(f"No ideas store at {IDEAS_DIR}. Run scripts/migrate_ideas.py first "
+              f"(the legacy queue is ideas.txt).")
+        return 1
+    absorb_inbox()
+    want = _pop_flag_value(argv, "--status")
+    show_all = "--all" in argv
+    ideas = load_ideas()
+    if want:
+        ideas = [i for i in ideas if i.status == want]
+    elif not show_all:
+        ideas = [i for i in ideas if i.status != "done"]
+    ideas.sort(key=lambda i: (IDEA_STATUSES.index(i.status), i.order, i.id))
+    counts = store_counts()
+    print("  ".join(f"{s}: {counts[s]}" for s in IDEA_STATUSES))
+    for i in ideas:
+        target = i.dir or _c("no dir", "31")
+        err = f"  ({i.last_error})" if i.last_error and i.status in ("failed", "parked") else ""
+        print(f"  {i.status:<8} {i.id:<40.40} attempts={i.attempts}  {target}{err}")
+        print(f"           {i.text[:100]}")
+    if not want and not show_all and counts["done"]:
+        print(_c(f"  ({counts['done']} done idea(s) hidden; --all to show)", "2"))
+    return 0
+
+
+def cmd_add(argv: list) -> int:
+    dir_ = _pop_flag_value(argv, "--dir")
+    goal = _pop_flag_value(argv, "--goal")
+    text = " ".join(a for a in argv).strip()
+    if not text:
+        print('usage: add "idea text" --dir /path/to/project --goal "one-line goal"')
+        return 2
+    if not store_enabled():
+        print(f"No ideas store at {IDEAS_DIR}. Run scripts/migrate_ideas.py first.")
+        return 1
+    with _FILE_LOCK:
+        idea = new_idea(text, dir=dir_ or "", goal=goal or "")
+        path, error = resolve_target_dir(idea.dir)
+        if path is not None:
+            idea.dir = str(path)
+        if error or not idea.goal:
+            print(f"Refusing to queue: {error or 'no goal declared (--goal)'}.")
+            return 1
+        save_idea(idea)
+    print(f"Queued {idea.id}")
+    return 0
+
+
+def cmd_park(argv: list) -> int:
+    reason = _pop_flag_value(argv, "--reason") or "parked by hand"
+    if not argv:
+        print("usage: park IDEA_ID [--reason TEXT]")
+        return 2
+    idea = get_idea(argv[0]) if store_enabled() else None
+    if idea is None:
+        print(f"No idea {argv[0]!r} in {IDEAS_DIR}")
+        return 1
+    idea.status, idea.last_error = "parked", reason
+    save_idea(idea)
+    print(f"Parked {idea.id}")
+    return 0
+
+
+def cmd_retry(argv: list) -> int:
+    dir_ = _pop_flag_value(argv, "--dir")
+    goal = _pop_flag_value(argv, "--goal")
+    if not argv:
+        print("usage: retry IDEA_ID [--dir PATH] [--goal TEXT]")
+        return 2
+    idea = get_idea(argv[0]) if store_enabled() else None
+    if idea is None:
+        print(f"No idea {argv[0]!r} in {IDEAS_DIR}")
+        return 1
+    if dir_ is not None:
+        path, error = resolve_target_dir(dir_)
+        if error:
+            print(f"Refusing: {error}")
+            return 1
+        idea.dir = str(path)
+    if goal is not None:
+        idea.goal = goal
+    with _FILE_LOCK:
+        pending = [i.order for i in load_ideas() if i.status == "pending" and i.id != idea.id]
+        idea.status, idea.attempts, idea.last_error = "pending", 0, ""
+        idea.order = (max(pending) + 1) if pending else idea.order
+        clear_retry(idea.queue_line())
+        save_idea(idea)
+    note = "" if idea.dir and idea.goal else "  (still needs --dir and --goal before it can run)"
+    print(f"Requeued {idea.id}{note}")
+    return 0
 
 
 # ---------- input validation framework ----------
@@ -1919,9 +2349,275 @@ def refill_from_suggestions() -> str | None:
     return idea
 
 
-def mark_done(idea: str, status: str, run_dir: Path) -> None:
-    with _FILE_LOCK, DONE_FILE.open("a") as f:
-        f.write(f"{dt.datetime.now():%Y-%m-%d %H:%M} [{status}] {idea} -> {run_dir.name}\n")
+def mark_done(idea: str, status: str, run_dir: Path, error: "str | None" = None,
+              queue_line: "str | None" = None) -> None:
+    """Record an outcome. With the ideas/ store this also moves the idea to its
+    new state and regenerates ideas_done.txt; otherwise it appends to the log.
+    `queue_line` is the raw queue line (it carries the store id)."""
+    with _FILE_LOCK:
+        if store_enabled():
+            idea = parse_idea_target(idea)[0]  # the store keeps metadata in frontmatter
+        line = f"{dt.datetime.now():%Y-%m-%d %H:%M} [{status}] {idea} -> {run_dir.name}"
+        if store_enabled():
+            _store_mark_done(idea, status, line, error, queue_line)
+            return
+        with DONE_FILE.open("a") as f:
+            f.write(line + "\n")
+
+
+# ---------- run records: what the spent quota produced ----------
+#
+# One JSON line per finished run in RUN_RECORDS_FILE: idea id, provider, status,
+# duration, tokens, the diff the run left in its target repo, and a one-line
+# summary taken from the run's own output. Token counts are not in `claude -p`
+# text output, so process_provider attributes the active block's totalTokens
+# delta across the runs of a batch afterwards, as a {"patch": ...} line.
+# `report` reads these back to answer "was the quota worth spending".
+
+_RUN_RECORD_LOCK = threading.Lock()
+_SESSION_RUNS: list = []   # run ids recorded by this process, in order
+_SHORTSTAT_RE = re.compile(r"(\d+) files? changed(?:, (\d+) insertions?\(\+\))?(?:, (\d+) deletions?\(-\))?")
+_OK_STATUSES = ("ok",)
+_NEVER_LAUNCHED = ("no-target", "invalid", "limit-requeued")
+
+
+def _in_git_repo(path: "Path | None") -> bool:
+    if not path:
+        return False
+    path = Path(path)
+    return any((p / ".git").exists() for p in (path, *path.parents))
+
+
+def _git(args: list, cwd) -> "str | None":
+    try:
+        out = subprocess.run(["git", "-C", str(cwd), *args],
+                             capture_output=True, text=True, timeout=30)
+    except (subprocess.SubprocessError, OSError):
+        return None
+    return out.stdout if out.returncode == 0 else None
+
+
+def _git_snapshot(target_dir) -> "str | None":
+    """HEAD of the target repo before a run, or None when it is not a repo."""
+    if not _in_git_repo(target_dir):
+        return None
+    head = _git(["rev-parse", "HEAD"], target_dir)
+    return head.strip() if head else None
+
+
+def _git_diff_stat(target_dir, before: "str | None") -> dict:
+    """Files/lines the run changed in its target repo: everything since the
+    pre-run HEAD (committed or not) plus new untracked files."""
+    stat = {"files_changed": None, "insertions": None, "deletions": None, "untracked": None}
+    if not before or not _in_git_repo(target_dir):
+        return stat
+    short = _git(["diff", "--shortstat", before], target_dir)
+    if short is None:
+        return stat
+    m = _SHORTSTAT_RE.search(short)
+    stat["files_changed"] = int(m.group(1)) if m else 0
+    stat["insertions"] = int(m.group(2) or 0) if m else 0
+    stat["deletions"] = int(m.group(3) or 0) if m else 0
+    untracked = _git(["ls-files", "--others", "--exclude-standard"], target_dir)
+    stat["untracked"] = len([ln for ln in (untracked or "").splitlines() if ln.strip()])
+    return stat
+
+
+def summarize_output(output: str, limit: int = 200) -> str:
+    """A one-line summary from a run's own output: its last meaningful line."""
+    for ln in reversed((output or "").splitlines()):
+        text = ln.strip().strip("#*->`|").strip()
+        if len(text) >= 8:
+            return text[:limit]
+    return ""
+
+
+def record_run(queue_line: str, provider_name: str, status: str, run_dir: Path,
+               duration_s: float, target: "dict | None", output: str,
+               git_before: "str | None") -> dict:
+    """Append one run record (never raises: bookkeeping must not fail a run)."""
+    target = target or {}
+    idea_id = idea_id_of(queue_line) or slugify(parse_idea_target(parse_idea_runtime(queue_line)[0])[0])
+    rec = {
+        "run": run_dir.name,
+        "idea_id": idea_id,
+        "idea": target.get("idea") or parse_idea_target(parse_idea_runtime(queue_line)[0])[0],
+        "provider": provider_name,
+        "status": status,
+        "ok": status in _OK_STATUSES,
+        "finished_at": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
+        "duration_s": round(duration_s, 1),
+        "tokens": None,
+        "dir": str(target["dir"]) if target.get("dir") else None,
+        **_git_diff_stat(target.get("dir"), git_before),
+        "summary": summarize_output(output),
+    }
+    try:
+        with _RUN_RECORD_LOCK:
+            with RUN_RECORDS_FILE.open("a") as f:
+                f.write(json.dumps(rec) + "\n")
+            _SESSION_RUNS.append(rec["run"])
+    except OSError as e:
+        log(f"Could not write run record: {e}")
+    return rec
+
+
+def attribute_tokens(run_ids: list, tokens_delta) -> None:
+    """Split a block's token growth evenly over the runs that caused it."""
+    if not run_ids or not isinstance(tokens_delta, (int, float)) or tokens_delta < 0:
+        return
+    share = tokens_delta / len(run_ids)
+    try:
+        with _RUN_RECORD_LOCK, RUN_RECORDS_FILE.open("a") as f:
+            for run in run_ids:
+                f.write(json.dumps({"patch": run, "tokens": round(share),
+                                    "tokens_basis": f"block delta / {len(run_ids)} run(s)"}) + "\n")
+    except OSError:
+        pass
+
+
+def load_run_records() -> list:
+    """All run records with their patches applied, oldest first."""
+    try:
+        lines = RUN_RECORDS_FILE.read_text().splitlines()
+    except OSError:
+        return []
+    by_run, order = {}, []
+    for ln in lines:
+        try:
+            item = json.loads(ln)
+        except ValueError:
+            continue
+        if not isinstance(item, dict):
+            continue
+        if "patch" in item:
+            if item["patch"] in by_run:
+                by_run[item["patch"]].update({k: v for k, v in item.items() if k != "patch"})
+            continue
+        if "run" in item:
+            by_run[item["run"]] = item
+            order.append(item["run"])
+    return [by_run[r] for r in dict.fromkeys(order)]
+
+
+def parse_period(spec: str) -> dt.timedelta:
+    """'30d', '12h', '2w' -> timedelta. Raises ValueError on anything else."""
+    m = re.fullmatch(r"\s*(\d+)\s*([hdw])\s*", spec or "")
+    if not m:
+        raise ValueError(f"bad period {spec!r} (use e.g. 30d, 12h, 2w)")
+    n = int(m.group(1))
+    return {"h": dt.timedelta(hours=n), "d": dt.timedelta(days=n), "w": dt.timedelta(weeks=n)}[m.group(2)]
+
+
+def build_report(period: dt.timedelta, now: "dt.datetime | None" = None) -> dict:
+    """Aggregate run records inside `period` into the numbers `report` prints."""
+    now = now or dt.datetime.now(dt.timezone.utc)
+    since = now - period
+    runs, source = [], "records"
+    for rec in load_run_records():
+        at = _parse_iso(rec.get("finished_at"))
+        if at is not None and at >= since and rec.get("status") not in _NEVER_LAUNCHED:
+            runs.append(rec)
+    if not runs:
+        # Before run records existed only the done log was kept: it answers
+        # attempts and success, not diff volume or tokens.
+        source = "done-log"
+        try:
+            done_lines = DONE_FILE.read_text().splitlines()
+        except OSError:
+            done_lines = []
+        for raw in done_lines:
+            m = _DONE_LINE_RE.match(raw.strip())
+            if not m:
+                continue
+            try:
+                at = dt.datetime.strptime(m["ts"], "%Y-%m-%d %H:%M").astimezone(dt.timezone.utc)
+            except ValueError:
+                continue
+            tail = _DONE_TAIL_RE.match(m["rest"])
+            text = (tail["idea"] if tail else m["rest"]).strip()
+            status = m["status"]
+            if at >= since and status not in _NEVER_LAUNCHED:
+                runs.append({"idea_id": text[:60], "idea": text,
+                             "status": status, "ok": status in _OK_STATUSES})
+    per_idea: dict = {}
+    for rec in runs:
+        agg = per_idea.setdefault(rec.get("idea_id"), {
+            "idea_id": rec.get("idea_id"), "idea": rec.get("idea"),
+            "runs": 0, "ok": 0, "failed": 0, "files_changed": 0, "last_status": None})
+        agg["runs"] += 1
+        agg["ok" if rec.get("ok") else "failed"] += 1
+        agg["files_changed"] += rec.get("files_changed") or 0
+        agg["last_status"] = rec.get("status")
+
+    def total(key):
+        vals = [r.get(key) for r in runs if isinstance(r.get(key), (int, float))]
+        return sum(vals) if vals else None
+
+    ok = sum(1 for r in runs if r.get("ok"))
+    productive = sum(1 for r in runs if r.get("ok") and ((r.get("files_changed") or 0)
+                                                         + (r.get("untracked") or 0)) > 0)
+    failing = sorted((a for a in per_idea.values() if a["failed"] >= 2 and a["ok"] == 0),
+                     key=lambda a: -a["failed"])
+    return {
+        "since": since.isoformat(timespec="seconds"),
+        "source": source,
+        "runs": len(runs),
+        "ideas_attempted": len(per_idea),
+        "ok": ok,
+        "success_rate": (ok / len(runs)) if runs else None,
+        "productive_runs": productive,
+        "duration_s": total("duration_s"),
+        "tokens": total("tokens"),
+        "files_changed": total("files_changed"),
+        "insertions": total("insertions"),
+        "deletions": total("deletions"),
+        "untracked": total("untracked"),
+        "consistently_failing": failing,
+        "top_ideas": sorted((a for a in per_idea.values() if a["files_changed"]),
+                            key=lambda a: -a["files_changed"])[:5],
+        "parked": [{"id": i.id, "reason": i.last_error} for i in load_ideas() if i.status == "parked"],
+    }
+
+
+def cmd_report(argv: list) -> int:
+    spec = _pop_flag_value(argv, "--last") or "30d"
+    try:
+        period = parse_period(spec)
+    except ValueError as e:
+        print(e)
+        return 2
+    rep = build_report(period)
+    if "--json" in argv:
+        print(json.dumps(rep, indent=2, default=str))
+        return 0
+    print(_c(f"last_second_usage — what the last {spec} of spare quota produced", "1"))
+    if not rep["runs"]:
+        print(f"  No runs since {rep['since']}.")
+        return 0
+    if rep["source"] == "done-log":
+        print(_c(f"  (No run records in this period; counts come from {DONE_FILE.name}, "
+                 f"which has no diff or token data.)", "33"))
+    fmt = lambda v, suffix="": "unknown" if v is None else f"{v:,.0f}{suffix}"
+    print(f"  Runs launched    : {rep['runs']} across {rep['ideas_attempted']} idea(s)")
+    print(f"  Success rate     : {rep['success_rate'] * 100:.0f}% ({rep['ok']} ok)")
+    if rep["source"] == "records":
+        print(f"  Productive runs  : {rep['productive_runs']} ok run(s) left a diff in their target repo")
+        print(f"  Diff volume      : {fmt(rep['files_changed'])} file(s), +{fmt(rep['insertions'])} "
+              f"-{fmt(rep['deletions'])}, {fmt(rep['untracked'])} new untracked")
+        minutes = None if rep["duration_s"] is None else rep["duration_s"] / 60
+        print(f"  Time / tokens    : {fmt(minutes, ' min')}, {fmt(rep['tokens'])} tokens")
+    if rep["top_ideas"]:
+        print("  Most output      :")
+        for a in rep["top_ideas"]:
+            print(f"    {a['files_changed']:>4} files  {a['idea_id']}")
+    if rep["consistently_failing"]:
+        print(_c("  Consistently failing (0 successes, 2+ failures):", "31"))
+        for a in rep["consistently_failing"]:
+            print(f"    {a['failed']}x {a['idea_id']}  last: {a['last_status']}")
+    if rep["parked"]:
+        print(f"  Parked ideas     : {len(rep['parked'])} (see `list --status parked`)")
+    return 0
 
 
 def _should_notify(status: str) -> bool:
@@ -2502,7 +3198,8 @@ def run_idea(provider: Provider, idea: str, time_budget_s: int, _is_fallback: bo
             log(f"[{provider.name}] Idea rejected by input validation: "
                 f"{'; '.join(result.errors)}")
             clear_retry(idea)  # never retry an idea that can't pass validation
-            mark_done(idea, "invalid", _VALIDATION_RUNDIR)
+            mark_done(idea, "invalid", _VALIDATION_RUNDIR, error="; ".join(result.errors),
+                      queue_line=idea)
             notify_run_complete(provider.name, idea, "invalid", _VALIDATION_RUNDIR)
             dd_emit_run(provider.name, "invalid")
             notify_desktop("last_second_usage: idea invalid", idea[:120])
@@ -2526,7 +3223,8 @@ def run_idea(provider: Provider, idea: str, time_budget_s: int, _is_fallback: bo
             f"Declare one with [dir=/path/to/project] [goal=...] "
             f"or add it to {IDEAS_DIR.name}/ with dir/goal frontmatter.")
         clear_retry(idea)  # a missing declaration is not a transient failure
-        mark_done(clean_idea, "no-target", _NO_TARGET_RUNDIR)
+        mark_done(clean_idea, "no-target", _NO_TARGET_RUNDIR, error=target["error"],
+                  queue_line=idea)
         notify_run_complete(provider.name, clean_idea, "no-target", _NO_TARGET_RUNDIR)
         dd_emit_run(provider.name, "no-target")
         notify_desktop("last_second_usage: idea refused (no target dir)", clean_idea[:120])
@@ -2541,6 +3239,7 @@ def run_idea(provider: Provider, idea: str, time_budget_s: int, _is_fallback: bo
         f"permission-mode {target['permission_mode']}): {clean_idea}")
     notify_desktop("last_second_usage: running idea", clean_idea[:120])
     started = time.monotonic()
+    git_before = _git_snapshot(target["dir"])
     status, combined = _execute_run(provider, clean_idea, run_dir, effective_budget, target)
 
     # Multi-provider fallback: a rate-limit or server (5xx) failure on the primary
@@ -2560,7 +3259,9 @@ def run_idea(provider: Provider, idea: str, time_budget_s: int, _is_fallback: bo
                                                   effective_budget, target)
             if fb_status == "ok":
                 clear_retry(idea)
-                mark_done(clean_idea, "ok", fb_dir)
+                mark_done(clean_idea, "ok", fb_dir, queue_line=idea)
+                record_run(idea, fb.name, "ok", fb_dir, time.monotonic() - started,
+                           target, fb_combined, git_before)
                 bundle_run_artifacts(fb_dir, clean_idea, fb, "ok")
                 notify_run_complete(fb.name, clean_idea, "ok", fb_dir)
                 dd_emit_run(fb.name, "ok")
@@ -2588,7 +3289,9 @@ def run_idea(provider: Provider, idea: str, time_budget_s: int, _is_fallback: bo
             status = f"{kind}-gaveup"
     elif status == "ok":
         clear_retry(idea)
-    mark_done(clean_idea, status, run_dir)
+    mark_done(clean_idea, status, run_dir, queue_line=idea)
+    record_run(idea, provider.name, status, run_dir, time.monotonic() - started,
+               target, combined, git_before)
     bundle_run_artifacts(run_dir, clean_idea, provider, status)
     notify_run_complete(provider.name, clean_idea, status, run_dir)
     dd_emit_run(provider.name, status)
@@ -2679,6 +3382,13 @@ def cmd_status() -> None:
         print()
     ideas = pending_ideas()
     count = len(ideas)
+    if store_enabled():
+        counts = store_counts()
+        print(f"  Idea store     : {IDEAS_DIR.name}/  " + "  ".join(
+            f"{s} {_c(str(counts[s]), '1')}" for s in IDEA_STATUSES))
+        undeclared = sum(1 for i in load_ideas() if i.status == "pending" and not (i.dir and i.goal))
+        if undeclared:
+            print("    " + _c(f"{undeclared} pending idea(s) lack dir/goal and will be refused", "33"))
     badge_code = "32" if count >= 3 else ("33" if count >= 1 else "31")
     badge = _c(f"[{count}]", badge_code, "1")
     queue_bar = _bar(min(count, 10), 10, fill_code=badge_code)
@@ -2834,6 +3544,8 @@ def process_provider(provider: Provider) -> bool:
             break
 
         budget = min(IDEA_TIMEOUT, max(60, int(minutes_left * 60)))
+        runs_before, tokens_before, block_before = (
+            len(_SESSION_RUNS), active.get("totalTokens"), _block_key(active))
         if len(batch) == 1:
             statuses = [run_idea(provider, batch[0], budget)]
         else:
@@ -2855,6 +3567,11 @@ def process_provider(provider: Provider) -> bool:
                 f"window resets at {reset_at.astimezone():%H:%M} (no retries until then).")
             break
         minutes_left, percent, active = provider.get_window()
+        if (active is not None and _block_key(active) == block_before
+                and isinstance(tokens_before, (int, float))
+                and isinstance(active.get("totalTokens"), (int, float))):
+            attribute_tokens(_SESSION_RUNS[runs_before:],
+                             active["totalTokens"] - tokens_before)
         if active is None:
             break
     return did_work
@@ -3714,6 +4431,16 @@ def main() -> None:
         cmd_discord()
     elif cmd == "presets":
         cmd_presets()
+    elif cmd == "list":
+        sys.exit(cmd_list(sys.argv[2:]))
+    elif cmd == "add":
+        sys.exit(cmd_add(sys.argv[2:]))
+    elif cmd == "park":
+        sys.exit(cmd_park(sys.argv[2:]))
+    elif cmd == "retry":
+        sys.exit(cmd_retry(sys.argv[2:]))
+    elif cmd == "report":
+        sys.exit(cmd_report(sys.argv[2:]))
     else:
         print(__doc__)
         sys.exit(2)

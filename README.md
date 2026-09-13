@@ -54,6 +54,43 @@ Claude Code settings already allow them** (`~/.claude/settings.json`
 rule can write outside the directory, so keep such rules out of the settings a
 headless run inherits.
 
+## The idea queue (`ideas/`)
+
+Each idea is one file in `ideas/` with frontmatter: `id`, `dir`, `goal`,
+`status` (`pending|running|done|failed|parked`), `attempts` (consecutive
+failures), `last_error`, `created`, `completed`, `order`. Below the idea text,
+a `## History` section holds that idea's lines from the run log.
+`ideas_done.txt` is generated from these files; do not edit it by hand.
+`ideas.txt` is now an inbox: lines appended there (by the dashboard, presets, or
+auto-generation) move into `ideas/` on the next read.
+
+```bash
+python3 last_second.py list                       # pending/running/failed/parked (--all, --status S)
+python3 last_second.py add "Add a --json flag" --dir ~/fable5/tool --goal "machine-readable output"
+python3 last_second.py park 0042 --reason "needs a design first"
+python3 last_second.py retry 0042 --dir ~/fable5/tool --goal "..."   # back to pending, attempts reset
+```
+
+An idea that fails `AUTO_PARK_AFTER` (default 3) times in a row is parked
+instead of retried again. The store was created from the old lists by
+`scripts/migrate_ideas.py`, which checks that `ideas_done.txt` regenerates byte
+for byte.
+
+## What the quota produced (`report`)
+
+Every run appends a record to `.run_records.jsonl`: idea id, provider, status,
+duration, tokens (the active block's token growth split across a batch), the
+diff it left in its target repo (`git diff --shortstat` against the pre-run
+HEAD, plus new untracked files), and a one-line summary from its own output.
+
+```bash
+python3 last_second.py report --last 30d          # runs, success rate, diff volume, failing ideas
+python3 last_second.py report --last 2w --json
+```
+
+For periods before records existed, `report` falls back to `ideas_done.txt`
+and shows attempts and success rate only.
+
 ## Usage
 
 ```bash
@@ -421,6 +458,8 @@ Add ideas by appending lines to `ideas.txt` (top idea runs first). Each run:
 | `ALLOW_UNKNOWN_USAGE` | `0` | `1` lets a run launch when the allotment cannot be sized |
 | `MIN_MINUTES_LEFT` | `2` | Hard floor: never launch with fewer minutes left |
 | `MAX_IDEAS_PER_BLOCK` | `3` | Never launch more ideas than this per 5-hour block |
+| `AUTO_PARK_AFTER` | `3` | Park an idea after this many consecutive failed attempts (`0` disables) |
+| `IDEAS_DIR` | `ideas/` | The idea store; when the directory is absent the legacy `ideas.txt` queue is used |
 | `CLAUDE_MODEL` | _(empty)_ | Model for Claude runs (`opus` / `sonnet` / `haiku`, or a full id like `claude-opus-4-8`); empty uses the CLI default. The `--model` flag overrides it |
 | `COPILOT_MODEL` | _(empty)_ | Model for Copilot runs; empty uses the Copilot CLI default |
 | `COPILOT_ENABLED` | `0` | `1` also monitors GitHub Copilot |

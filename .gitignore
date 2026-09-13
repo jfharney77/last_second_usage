@@ -9,6 +9,10 @@ watch.log
 .paused
 .run_presets.json
 .run_notes.json
+.usage_state.json
+.block_launches.json
+.run_records.jsonl
+ideas/*.md.tmp
 
 # Local Copilot usage doc (the .example.json is committed as a template)
 .copilot_usage.json
