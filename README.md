@@ -17,6 +17,43 @@ you haven't already used most of your allotment.
   **largest completed historical block** (33 blocks of history available).
   Set `TOKEN_LIMIT=<number>` to pin it explicitly.
 
+## Safety: when it launches, and what a run may touch
+
+Every launch goes through one decision (`launch_decision`) whose gates are
+printed by `status` and `plan`, in order. The first closed gate is the reason:
+
+| Gate | Closed when |
+|---|---|
+| `sandbox` | the provider cannot be pinned to a permission mode (Copilot, generic fallback CLIs) and `ALLOW_UNSANDBOXED_PROVIDERS` is not `1` |
+| `usage-source` | `ccusage` is missing, fails, exits non-zero, prints nothing, prints non-JSON, or prints JSON without a `blocks` list. **Fail closed**: `status` prints `Usage state UNKNOWN` with the reason |
+| `usage-known` | the allotment cannot be sized (no completed block to anchor the estimate), unless `ALLOW_UNKNOWN_USAGE=1` |
+| `hard-floor` | fewer than `MIN_MINUTES_LEFT` (default 2) minutes remain |
+| `trigger` | more than `THRESHOLD_MINUTES` remain |
+| `usage-cap` | estimated usage is at or above `MAX_USAGE_PERCENT` |
+| `block-budget` | `MAX_IDEAS_PER_BLOCK` (default 3) ideas were already launched in this block |
+
+`status` also shows the estimate's basis: the largest completed block it is
+anchored to, that block's date, how many completed blocks of history exist,
+the spread between the smallest and largest, and a confidence label.
+
+**Sandbox.** Each idea must declare a target directory and a one-line goal,
+either as frontmatter in `ideas/` or inline as `[dir=/path/to/project]
+[goal=...]`. An idea without both is refused, never run somewhere arbitrary.
+The directory must exist and may not be `/`, `$HOME` itself, or anywhere inside
+this repo. A run's process cwd is that directory and its command line always
+carries `--permission-mode $UNATTENDED_PERMISSION_MODE` (default `acceptEdits`);
+any `--permission-mode`, `--add-dir`, or `--dangerously-skip-permissions` in
+`CLAUDE_FLAGS` is dropped.
+
+What an unattended run may touch: under `acceptEdits`, Claude Code auto-accepts
+file edits inside its working directory (the declared target) and nothing else;
+the transcript is written by this tool into `runs/<run>/`. Tools that need
+approval (e.g. shell commands) are denied in headless mode **unless your own
+Claude Code settings already allow them** (`~/.claude/settings.json`
+`permissions.allow`, or `--allowedTools` in `CLAUDE_FLAGS`). An allowed Bash
+rule can write outside the directory, so keep such rules out of the settings a
+headless run inherits.
+
 ## Usage
 
 ```bash
@@ -73,8 +110,9 @@ python3 last_second.py run-one
 # Same but on the Copilot provider:
 python3 last_second.py run-one copilot
 
-# Run with full permissions (ideas execute shell commands without prompts):
-CLAUDE_FLAGS="--dangerously-skip-permissions" python3 last_second.py run-one
+# Run a different permission mode (the mode is always pinned on the command
+# line; --dangerously-skip-permissions and --add-dir in CLAUDE_FLAGS are dropped):
+UNATTENDED_PERMISSION_MODE=plan python3 last_second.py run-one
 
 # Pin the model for this run (works on any command; overrides CLAUDE_MODEL):
 python3 last_second.py run-one --model sonnet
@@ -359,7 +397,7 @@ Add ideas by appending lines to `ideas.txt` (top idea runs first). Each run:
 | Var | Default | Meaning |
 |---|---|---|
 | `THRESHOLD_MINUTES` | `45` | Activate when ≤ this many minutes remain |
-| `MAX_USAGE_PERCENT` | `95` | Don't spend if usage is already ≥ this (skipped if allotment can't be sized; set `TOKEN_LIMIT` to enforce) |
+| `MAX_USAGE_PERCENT` | `95` | Don't spend if usage is already ≥ this (an unsized allotment blocks launches; see `ALLOW_UNKNOWN_USAGE`) |
 | `TOKEN_LIMIT` | `auto` | Block allotment; `auto` = largest past block |
 | `AUTO_LIMIT_TTL` | `600` | Seconds to reuse the cached auto TOKEN_LIMIT before rescanning ccusage history; `0` = always recompute |
 | `IDEA_TIMEOUT` | `540` | Max seconds per idea (also capped by time left) |
@@ -376,7 +414,13 @@ Add ideas by appending lines to `ideas.txt` (top idea runs first). Each run:
 | `VALIDATE_IDEAS` | `1` | Pre-check each idea before running it; a malformed idea is recorded `invalid` and dropped (never retried). `0` disables enforcement |
 | `IDEA_MIN_LENGTH` | `10` | Reject ideas shorter than this many characters |
 | `IDEA_MAX_LENGTH` | `2000` | Reject ideas longer than this many characters |
-| `CLAUDE_FLAGS` | `--permission-mode acceptEdits` | Extra flags for `claude -p` |
+| `CLAUDE_FLAGS` | `--permission-mode acceptEdits` | Extra flags for `claude -p` (`--permission-mode`, `--add-dir`, `--dangerously-skip-permissions` are dropped) |
+| `UNATTENDED_PERMISSION_MODE` | `acceptEdits` | Permission mode written into every `claude -p` command line |
+| `REQUIRE_IDEA_TARGET` | `1` | Refuse ideas without a declared target directory and goal |
+| `ALLOW_UNSANDBOXED_PROVIDERS` | `0` | `1` lets Copilot and fallback CLIs launch even though their runs cannot be pinned |
+| `ALLOW_UNKNOWN_USAGE` | `0` | `1` lets a run launch when the allotment cannot be sized |
+| `MIN_MINUTES_LEFT` | `2` | Hard floor: never launch with fewer minutes left |
+| `MAX_IDEAS_PER_BLOCK` | `3` | Never launch more ideas than this per 5-hour block |
 | `CLAUDE_MODEL` | _(empty)_ | Model for Claude runs (`opus` / `sonnet` / `haiku`, or a full id like `claude-opus-4-8`); empty uses the CLI default. The `--model` flag overrides it |
 | `COPILOT_MODEL` | _(empty)_ | Model for Copilot runs; empty uses the Copilot CLI default |
 | `COPILOT_ENABLED` | `0` | `1` also monitors GitHub Copilot |
@@ -404,9 +448,8 @@ Add ideas by appending lines to `ideas.txt` (top idea runs first). Each run:
 | `DATADOG_TAGS` | _(empty)_ | Comma list of extra `key:value` tags applied to every metric |
 | `DATADOG_TIMEOUT` | `10` | Datadog submission timeout (seconds) |
 
-For fully autonomous runs (letting ideas execute shell commands without
-prompts) set `CLAUDE_FLAGS="--dangerously-skip-permissions"` — runs happen in
-fresh scratch dirs under `runs/`, but understand the risk before enabling it.
+Unattended runs cannot be given `--dangerously-skip-permissions`; see
+"Safety" above for what a run may touch and how to change the pinned mode.
 
 ## Run it automatically
 

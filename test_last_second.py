@@ -11,6 +11,7 @@ All `ccusage` (npx) calls are mocked — no real subprocess ever runs.
 import datetime as dt
 import json
 import types
+from pathlib import Path
 
 import pytest
 
@@ -37,6 +38,24 @@ def _active_block(total_tokens, minutes_left=30):
 
 def _past_block(total_tokens, is_gap=False):
     return {"isActive": False, "isGap": is_gap, "totalTokens": total_tokens}
+
+
+def _decl(idea, target_dir, goal="ship it"):
+    """An idea line carrying the sandbox declaration run_idea now requires."""
+    return f"{idea} [dir={target_dir}] [goal={goal}]"
+
+
+@pytest.fixture(autouse=True)
+def _isolate_state(monkeypatch, tmp_path):
+    """Keep the state files added for the launch gate and the ideas/ store out of
+    the real repo, for every test (they are written as a side effect of a window
+    read or a launch, not only by the tests that assert on them)."""
+    monkeypatch.setattr(ls, "USAGE_STATE_FILE", tmp_path / ".usage_state.json")
+    monkeypatch.setattr(ls, "BLOCK_LAUNCHES_FILE", tmp_path / ".block_launches.json")
+    monkeypatch.setattr(ls, "RUN_RECORDS_FILE", tmp_path / ".run_records.jsonl")
+    monkeypatch.setattr(ls, "IDEAS_DIR", tmp_path / "ideas")
+    monkeypatch.setattr(ls, "_USAGE_FAULT", None)
+    monkeypatch.setattr(ls, "_LAST_BASIS", None)
 
 
 @pytest.fixture
@@ -605,11 +624,14 @@ def test_refill_no_suggestions_file(state_files):
 # execute an idea: the queue file is unchanged after a plan, regardless of
 # outcome.
 
-def _plan_claude(mock_ccusage, state_files, monkeypatch, blocks, ideas=None):
+def _plan_claude(mock_ccusage, state_files, monkeypatch, blocks, ideas=None,
+                 target_dir=None):
     monkeypatch.setattr(ls, "TOKEN_LIMIT", "auto")
     monkeypatch.setattr(ls, "THRESHOLD_MINUTES", 45.0)
     monkeypatch.setattr(ls.CLAUDE_PROVIDER, "threshold_minutes", 45.0)
     if ideas is not None:
+        if target_dir is not None:
+            ideas = [_decl(i, target_dir) for i in ideas]
         state_files["IDEAS_FILE"].write_text("\n".join(ideas) + "\n")
     mock_ccusage(stdout=_blocks_payload(blocks))
     return ls.plan_provider(ls.CLAUDE_PROVIDER)
@@ -641,23 +663,27 @@ def test_plan_paused_blocked(mock_ccusage, state_files, monkeypatch, tmp_path):
     assert "paused" in plan["reason"]
 
 
-def test_plan_triggered_lists_ideas(mock_ccusage, state_files, monkeypatch):
+def test_plan_triggered_lists_ideas(mock_ccusage, state_files, monkeypatch, tmp_path):
     # Near reset, low usage -> fires; both ideas fit in 30 min.
     blocks = [_past_block(1000), _active_block(100, minutes_left=30)]
     plan = _plan_claude(mock_ccusage, state_files, monkeypatch, blocks,
-                        ideas=["idea one", "idea two"])
+                        ideas=["idea one", "idea two"], target_dir=tmp_path)
     assert plan["blocked"] is False
     runs = [r["idea"] for r in plan["would_run"]]
     assert runs == ["idea one", "idea two"]
     assert all(r["budget_s"] > 0 for r in plan["would_run"])
 
 
-def test_plan_defers_when_window_too_short(mock_ccusage, state_files, monkeypatch):
-    # Very little time left: first idea consumes the remaining minute, the rest defer.
+def test_plan_defers_when_window_too_short(mock_ccusage, state_files, monkeypatch, tmp_path):
+    # Very little time left: the first idea consumes the remaining minute, the
+    # rest defer. The hard floor is lowered here so this test keeps measuring
+    # the budget walk rather than the floor (which has its own tests).
     monkeypatch.setattr(ls, "IDEA_TIMEOUT", 540)
+    monkeypatch.setattr(ls, "MIN_MINUTES_LEFT", 0.5)
     blocks = [_past_block(1000), _active_block(100, minutes_left=1)]
     plan = _plan_claude(mock_ccusage, state_files, monkeypatch, blocks,
-                        ideas=["idea one", "idea two", "idea three"])
+                        ideas=["idea one", "idea two", "idea three"],
+                        target_dir=tmp_path)
     assert len(plan["would_run"]) == 1
     assert plan["would_run"][0]["idea"] == "idea one"
     assert [s["idea"] for s in plan["skipped"]] == ["idea two", "idea three"]
@@ -887,11 +913,17 @@ def run_idea_env(monkeypatch, tmp_path):
     monkeypatch.setattr(ls, "RETRY_BACKOFF_FILE", tmp_path / ".idea_retry_backoff.json")
     monkeypatch.setattr(ls, "WEBHOOK_URL", "")  # no real notifications
     monkeypatch.setattr(ls, "find_tool", lambda name: name)
+    (tmp_path / "project").mkdir(exist_ok=True)  # a declarable target directory
+    # These tests exercise queue/retry/budget behavior with bare idea lines that
+    # predate the sandbox declaration. Enforcement has its own tests below
+    # (test_run_idea_refuses_*), which use the real default.
+    monkeypatch.setattr(ls, "REQUIRE_IDEA_TARGET", False)
     return tmp_path
 
 
 def test_run_idea_falls_back_on_server_error(run_idea_env, monkeypatch):
     monkeypatch.setattr(ls, "FALLBACK_ENABLED", True)
+    monkeypatch.setattr(ls, "ALLOW_UNSANDBOXED_PROVIDERS", True)
     monkeypatch.setattr(ls, "FALLBACK_PROVIDER", "copilot")
 
     def fake_run(cmd, **kwargs):
@@ -1949,3 +1981,326 @@ def test_pop_flag_value_trailing_without_value():
     argv = ["status", "--model"]
     assert ls._pop_flag_value(argv, "--model") is None
     assert argv == ["status"]
+
+
+# ---------- fail-closed launch gate (improvement 1) ----------
+#
+# The rule under test: an unavailable, empty, or unparseable ccusage result, or
+# an allotment that cannot be sized, must mean DO NOT RUN. These tests drive the
+# whole decision — process_provider — not just the parser, so a future refactor
+# that re-opens the gate somewhere downstream still fails here.
+
+def _no_launch_env(monkeypatch, state_files, tmp_path):
+    """Wire process_provider so that a launch, if one happened, would be visible."""
+    launched = []
+    monkeypatch.setattr(ls, "run_idea",
+                        lambda prov, idea, budget: launched.append(idea) or "ok")
+    monkeypatch.setattr(ls, "TOKEN_LIMIT", "auto")
+    monkeypatch.setattr(ls, "PAUSE_FILE", tmp_path / ".paused")
+    monkeypatch.setattr(ls, "REFILL_MINUTES", 0.0)
+    state_files["IDEAS_FILE"].write_text(f"do the thing [dir={tmp_path}] [goal=g]\n")
+    return launched
+
+
+@pytest.mark.parametrize("kwargs, fault_fragment", [
+    ({"stdout": "{ this is not valid json"}, "not valid JSON"),
+    ({"stdout": ""}, "no output"),
+    ({"stdout": json.dumps({"unexpected": True})}, "blocks"),
+    ({"stdout": json.dumps({"blocks": "nope"})}, "blocks"),
+    ({"stdout": "", "returncode": 2, "stderr": "boom"}, "exited 2"),
+    ({"raises": OSError("npx exploded")}, "call failed"),
+])
+def test_unusable_ccusage_never_launches(mock_ccusage, state_files, monkeypatch,
+                                         tmp_path, kwargs, fault_fragment):
+    launched = _no_launch_env(monkeypatch, state_files, tmp_path)
+    mock_ccusage(**kwargs)
+
+    assert ls.process_provider(ls.CLAUDE_PROVIDER) is False
+    assert launched == []                                  # nothing was run
+    assert fault_fragment in ls.usage_fault()["fault"]      # and status can say why
+    assert ls.pending_ideas()                              # queue untouched
+
+
+def test_missing_ccusage_binary_never_launches(state_files, monkeypatch, tmp_path):
+    launched = _no_launch_env(monkeypatch, state_files, tmp_path)
+    monkeypatch.setattr(ls, "USAGE_STATE_FILE", tmp_path / ".usage_state.json")
+
+    def no_tool(name):
+        raise RuntimeError(f"'{name}' not found on PATH")
+
+    monkeypatch.setattr(ls, "find_tool", no_tool)
+    assert ls.process_provider(ls.CLAUDE_PROVIDER) is False
+    assert launched == []
+    assert "unavailable" in ls.usage_fault()["fault"]
+
+
+def test_unsizable_allotment_never_launches(mock_ccusage, state_files, monkeypatch, tmp_path):
+    """No completed block -> percent is None -> unknown usage -> fail closed."""
+    launched = _no_launch_env(monkeypatch, state_files, tmp_path)
+    mock_ccusage(stdout=_blocks_payload([_active_block(5000, minutes_left=10)]))
+
+    assert ls.process_provider(ls.CLAUDE_PROVIDER) is False
+    assert launched == []
+    decision = ls.launch_decision(ls.CLAUDE_PROVIDER, 10.0, None,
+                                  {"id": "b", "totalTokens": 5000})
+    assert decision["allow"] is False
+    assert "failing closed" in decision["reason"]
+
+
+def test_unknown_usage_override_is_opt_in(monkeypatch):
+    monkeypatch.setattr(ls, "ALLOW_UNKNOWN_USAGE", True)
+    decision = ls.launch_decision(ls.CLAUDE_PROVIDER, 10.0, None, {"id": "b"})
+    assert decision["allow"] is True                      # only with the override on
+
+
+def test_hard_floor_blocks_a_nearly_closed_window(mock_ccusage, state_files,
+                                                  monkeypatch, tmp_path):
+    launched = _no_launch_env(monkeypatch, state_files, tmp_path)
+    monkeypatch.setattr(ls, "MIN_MINUTES_LEFT", 2.0)
+    mock_ccusage(stdout=_blocks_payload(
+        [_past_block(10000), _active_block(100, minutes_left=1)]))
+
+    assert ls.process_provider(ls.CLAUDE_PROVIDER) is False
+    assert launched == []
+
+
+def test_per_block_launch_budget_is_capped(monkeypatch, tmp_path):
+    active = {"id": "block-1", "totalTokens": 10}
+    monkeypatch.setattr(ls, "MAX_IDEAS_PER_BLOCK", 2)
+    for _ in range(2):
+        assert ls.launch_decision(ls.CLAUDE_PROVIDER, 10.0, 10.0, active)["allow"]
+        ls.note_block_launch(active)
+    decision = ls.launch_decision(ls.CLAUDE_PROVIDER, 10.0, 10.0, active)
+    assert decision["allow"] is False
+    assert "per-block launch budget" in decision["reason"]
+    # A new block starts the budget over.
+    assert ls.launch_decision(ls.CLAUDE_PROVIDER, 10.0, 10.0,
+                              {"id": "block-2"})["allow"] is True
+
+
+def test_every_gate_is_reported_for_explainability(monkeypatch):
+    decision = ls.launch_decision(ls.CLAUDE_PROVIDER, 10.0, 10.0, {"id": "b"})
+    names = [g["name"] for g in decision["gates"]]
+    assert names == ["sandbox", "usage-source", "usage-known", "hard-floor",
+                     "trigger", "usage-cap", "block-budget"]
+    assert all(g["detail"] for g in decision["gates"])
+
+
+def test_estimate_basis_reports_anchor_and_confidence():
+    blocks = [_past_block(1000), _past_block(9000), _past_block(8000),
+              _active_block(500)]
+    basis = ls.estimate_basis(blocks)
+    assert basis["anchor_tokens"] == 9000
+    assert basis["history"] == 3
+    assert basis["spread"] > 0.5
+    assert basis["confidence"].startswith("low")
+
+
+def test_estimate_basis_without_history_is_empty():
+    basis = ls.estimate_basis([_active_block(500)])
+    assert basis["anchor_tokens"] is None
+    assert basis["confidence"] == "none"
+
+
+def test_status_surfaces_the_usage_fault(mock_ccusage, monkeypatch, capsys):
+    monkeypatch.setattr(ls, "COPILOT_ENABLED", False)
+    mock_ccusage(stdout="not json at all")
+    ls.cmd_status()
+    out = capsys.readouterr().out
+    assert "UNKNOWN" in out
+    assert "Failing closed" in out
+
+
+# ---------- unattended run sandbox (improvement 2) ----------
+
+def test_target_declaration_is_required_by_default():
+    assert ls.REQUIRE_IDEA_TARGET is True
+
+
+def test_run_idea_refuses_an_idea_without_a_directory(run_idea_env, monkeypatch):
+    monkeypatch.setattr(ls, "REQUIRE_IDEA_TARGET", True)   # the real default
+    monkeypatch.setattr(ls, "DESKTOP_NOTIFY", False)
+    calls = []
+    monkeypatch.setattr(ls.subprocess, "run",
+                        lambda cmd, **kw: calls.append(cmd) or _proc(stdout="", returncode=0))
+
+    status = ls.run_idea(ls.CLAUDE_PROVIDER, "do something useful somewhere", 30)
+
+    assert status == "no-target"
+    assert calls == []                                     # the agent never started
+    assert "[no-target]" in (run_idea_env / "ideas_done.txt").read_text()
+    assert ls.retry_ready_at("do something useful somewhere") is None  # not retried
+
+
+def test_run_idea_refuses_an_idea_without_a_goal(run_idea_env, monkeypatch):
+    monkeypatch.setattr(ls, "REQUIRE_IDEA_TARGET", True)
+    monkeypatch.setattr(ls, "DESKTOP_NOTIFY", False)
+    calls = []
+    monkeypatch.setattr(ls.subprocess, "run",
+                        lambda cmd, **kw: calls.append(cmd) or _proc(stdout="", returncode=0))
+    idea = f"do something useful [dir={run_idea_env / 'project'}]"
+
+    assert ls.run_idea(ls.CLAUDE_PROVIDER, idea, 30) == "no-target"
+    assert calls == []
+
+
+@pytest.mark.parametrize("raw, fragment", [
+    (None, "no target directory declared"),
+    ("", "no target directory declared"),
+    ("/definitely/not/here", "does not exist"),
+    ("/", "filesystem root"),
+])
+def test_resolve_target_dir_refusals(raw, fragment):
+    path, error = ls.resolve_target_dir(raw)
+    assert path is None
+    assert fragment in error
+
+
+def test_resolve_target_dir_refuses_home_and_own_repo(tmp_path, monkeypatch):
+    path, error = ls.resolve_target_dir(str(Path.home()))
+    assert path is None and "home directory" in error
+    # Pointing an unattended agent at the tool that launches it is never allowed.
+    monkeypatch.setattr(ls, "BASE_DIR", tmp_path)
+    (tmp_path / "inside").mkdir()
+    path, error = ls.resolve_target_dir(str(tmp_path / "inside"))
+    assert path is None and "inside this tool's repo" in error
+
+
+def test_resolve_target_dir_accepts_a_real_project(tmp_path):
+    project = tmp_path / "proj"
+    project.mkdir()
+    path, error = ls.resolve_target_dir(str(project))
+    assert error is None
+    assert path == project.resolve()
+
+
+@pytest.mark.parametrize("line, clean, has_dir, goal", [
+    ("ship it [dir=/tmp] [goal=make x]", "ship it", True, "make x"),
+    ("ship it [cwd=/tmp]", "ship it", True, None),
+    ("ship it", "ship it", False, None),
+])
+def test_parse_idea_target(line, clean, has_dir, goal):
+    text, raw_dir, parsed_goal = ls.parse_idea_target(line)
+    assert text == clean
+    assert (raw_dir is not None) == has_dir
+    assert parsed_goal == goal
+
+
+def test_run_pins_cwd_and_permission_mode(run_idea_env, monkeypatch):
+    """A launched run works in the declared directory, under an explicit mode."""
+    monkeypatch.setattr(ls, "REQUIRE_IDEA_TARGET", True)
+    monkeypatch.setattr(ls, "DESKTOP_NOTIFY", False)
+    monkeypatch.setattr(ls, "CLAUDE_FLAGS", ["--permission-mode", "bypassPermissions"])
+    monkeypatch.setattr(ls, "UNATTENDED_PERMISSION_MODE", "acceptEdits")
+    project = run_idea_env / "project"
+    seen = {}
+
+    def fake_run(cmd, **kwargs):
+        seen["cmd"], seen["cwd"] = cmd, kwargs.get("cwd")
+        return _proc(stdout="built it", returncode=0)
+
+    monkeypatch.setattr(ls.subprocess, "run", fake_run)
+    idea = _decl("build a thing", project, goal="a thing that builds")
+
+    assert ls.run_idea(ls.CLAUDE_PROVIDER, idea, 30) == "ok"
+    assert seen["cwd"] == project.resolve()               # never the repo, never $HOME
+    # The mode is written into the command line, not inherited, and the
+    # configured-but-riskier mode from CLAUDE_FLAGS is dropped.
+    assert seen["cmd"].count("--permission-mode") == 1
+    assert seen["cmd"][seen["cmd"].index("--permission-mode") + 1] == "acceptEdits"
+    assert "bypassPermissions" not in seen["cmd"]
+    prompt = " ".join(seen["cmd"])
+    assert str(project.resolve()) in prompt               # the constraint is in the prompt
+    assert "a thing that builds" in prompt
+    assert "[dir=" not in prompt and "[goal=" not in prompt
+
+
+def test_pinned_claude_flags_strips_inherited_modes(monkeypatch):
+    monkeypatch.setattr(ls, "UNATTENDED_PERMISSION_MODE", "acceptEdits")
+    flags = ls.pinned_claude_flags(["--permission-mode=bypassPermissions", "--verbose",
+                                    "--permission-mode", "plan"])
+    assert flags == ["--permission-mode", "acceptEdits", "--verbose"]
+
+
+def test_plan_shows_the_sandbox_constraint(mock_ccusage, state_files, monkeypatch,
+                                           tmp_path, capsys):
+    monkeypatch.setattr(ls, "COPILOT_ENABLED", False)
+    monkeypatch.setattr(ls, "REQUIRE_IDEA_TARGET", True)
+    project = tmp_path / "proj"
+    project.mkdir()
+    state_files["IDEAS_FILE"].write_text(
+        _decl("ship a feature", project, goal="ship the feature") + "\n"
+        + "an idea with no declaration\n")
+    mock_ccusage(stdout=_blocks_payload(
+        [_past_block(10000), _active_block(100, minutes_left=30)]))
+    monkeypatch.setattr(ls, "TOKEN_LIMIT", "auto")
+    monkeypatch.setattr(ls, "PAUSE_FILE", tmp_path / ".paused")
+
+    plan = ls.plan_provider(ls.CLAUDE_PROVIDER)
+    assert [r["idea"] for r in plan["would_run"]] == ["ship a feature"]
+    assert plan["would_run"][0]["dir"] == str(project.resolve())
+    assert plan["would_run"][0]["permission_mode"] == ls.UNATTENDED_PERMISSION_MODE
+    assert plan["skipped"][0]["idea"] == "an idea with no declaration"
+    assert "refused" in plan["skipped"][0]["why"]
+
+    ls.cmd_plan()
+    out = capsys.readouterr().out
+    assert "--permission-mode" in out
+    assert str(project.resolve()) in out
+
+
+def test_fallback_is_refused_unless_unsandboxed_runs_are_allowed(run_idea_env, monkeypatch):
+    """Copilot cannot be pinned to a permission mode, so it is not a silent fallback."""
+    monkeypatch.setattr(ls, "FALLBACK_ENABLED", True)
+    monkeypatch.setattr(ls, "FALLBACK_PROVIDER", "copilot")
+    monkeypatch.setattr(ls, "ALLOW_UNSANDBOXED_PROVIDERS", False)
+    monkeypatch.setattr(ls, "DESKTOP_NOTIFY", False)
+    calls = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append(cmd[0])
+        return _proc(stdout="API error 529 Overloaded", returncode=1)
+
+    monkeypatch.setattr(ls.subprocess, "run", fake_run)
+    ls.run_idea(ls.CLAUDE_PROVIDER, "ship a feature", 30)
+    assert "claude" in calls
+    assert not any("copilot" in c for c in calls)         # copilot never started
+
+
+def test_unsandboxed_provider_gate_is_closed_by_default(monkeypatch):
+    monkeypatch.setattr(ls, "ALLOW_UNSANDBOXED_PROVIDERS", False)
+    decision = ls.launch_decision(ls.COPILOT_PROVIDER, 10.0, 10.0, {"id": "b"})
+    assert decision["allow"] is False
+    assert decision["gates"][0]["name"] == "sandbox"
+    assert "cannot be sandboxed" in decision["reason"]
+    monkeypatch.setattr(ls, "ALLOW_UNSANDBOXED_PROVIDERS", True)
+    monkeypatch.setattr(ls.COPILOT_PROVIDER, "threshold_minutes", 45.0)
+    assert ls.launch_decision(ls.COPILOT_PROVIDER, 10.0, 10.0, {"id": "b"})["allow"] is True
+
+
+def test_pinned_claude_flags_drops_widening_flags(monkeypatch):
+    monkeypatch.setattr(ls, "UNATTENDED_PERMISSION_MODE", "acceptEdits")
+    flags = ls.pinned_claude_flags(["--dangerously-skip-permissions", "--add-dir", "/", "/etc",
+                                    "--verbose", "--add-dir=/home", "--output-format", "text"])
+    assert flags == ["--permission-mode", "acceptEdits", "--verbose", "--output-format", "text"]
+
+
+def test_parallel_batch_never_exceeds_the_block_budget(mock_ccusage, state_files,
+                                                      monkeypatch, tmp_path):
+    launched = []
+    monkeypatch.setattr(ls, "run_idea",
+                        lambda prov, idea, budget: launched.append(idea) or "ok")
+    monkeypatch.setattr(ls, "TOKEN_LIMIT", "auto")
+    monkeypatch.setattr(ls, "PAUSE_FILE", tmp_path / ".paused")
+    monkeypatch.setattr(ls, "REFILL_MINUTES", 0.0)
+    monkeypatch.setattr(ls, "AUTO_GENERATE_IDEAS", False, raising=False)
+    monkeypatch.setattr(ls, "MAX_PARALLEL_IDEAS", 5)
+    monkeypatch.setattr(ls, "MAX_IDEAS_PER_BLOCK", 2)
+    monkeypatch.setattr(ls.CLAUDE_PROVIDER, "threshold_minutes", 45.0)
+    state_files["IDEAS_FILE"].write_text(
+        "".join(_decl(f"idea {i}", tmp_path) + "\n" for i in range(6)))
+    mock_ccusage(stdout=_blocks_payload(
+        [_past_block(100000), _active_block(100, minutes_left=30)]))
+
+    ls.process_provider(ls.CLAUDE_PROVIDER)
+    assert len(launched) == 2

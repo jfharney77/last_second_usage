@@ -222,6 +222,10 @@ RETRY_BACKOFF_FILE = BASE_DIR / ".idea_retry_backoff.json"  # per-idea "don't re
 PRESETS_FILE = BASE_DIR / ".run_presets.json"  # named, saved snapshots of the idea queue
 TOKEN_CACHE_FILE = BASE_DIR / ".token_cache.json"  # cached token limit + age
 PAUSE_FILE = BASE_DIR / ".paused"  # when present, check skips processing
+USAGE_STATE_FILE = BASE_DIR / ".usage_state.json"  # last ccusage fault (why the estimate is unknown)
+BLOCK_LAUNCHES_FILE = BASE_DIR / ".block_launches.json"  # ideas launched in the current 5h block
+IDEAS_DIR = Path(os.getenv("IDEAS_DIR", str(BASE_DIR / "ideas")))  # one-file-per-idea queue store
+RUN_RECORDS_FILE = BASE_DIR / ".run_records.jsonl"  # per-run outcome records (what the quota produced)
 SUGGESTIONS_FILE = Path(os.getenv("SUGGESTIONS_FILE", str(BASE_DIR.parent / "IDEAS_SUGGESTIONS.md")))
 
 THRESHOLD_MINUTES = float(os.getenv("THRESHOLD_MINUTES", "45"))
@@ -263,6 +267,41 @@ CLAUDE_FLAGS = os.getenv("CLAUDE_FLAGS", "--permission-mode acceptEdits").split(
 # full id like claude-opus-4-8, to pin it. The `--model <name>` CLI flag
 # overrides this for a single invocation.
 CLAUDE_MODEL = os.getenv("CLAUDE_MODEL", "").strip()
+
+# ---------- fail-closed launch gates ----------
+# The percentage is an *estimate*: the plan's real limit is opaque, so usage is
+# measured against the largest completed historical block (see estimate_basis).
+# An estimate that is wrong in the optimistic direction costs a whole block, so
+# every uncertainty resolves to "do not run":
+#   * ccusage unavailable/unparseable  -> no window, no launch (see _fetch_blocks)
+#   * allotment unsizable (percent None) -> no launch unless ALLOW_UNKNOWN_USAGE=1
+#   * minutes_left below MIN_MINUTES_LEFT -> no launch (hard floor, below which a
+#     run cannot finish and only leaks into the next block)
+#   * MAX_IDEAS_PER_BLOCK launches already made in this block -> no launch,
+#     whatever the estimate says
+ALLOW_UNKNOWN_USAGE = os.getenv("ALLOW_UNKNOWN_USAGE", "0").strip().lower() not in ("0", "", "false", "no")
+MIN_MINUTES_LEFT = float(os.getenv("MIN_MINUTES_LEFT", "2"))
+MAX_IDEAS_PER_BLOCK = int(os.getenv("MAX_IDEAS_PER_BLOCK", "3"))
+
+# ---------- unattended run sandbox ----------
+# Runs are launched by a timer with nobody watching, so the blast radius is
+# whatever directory and permission mode the run inherits. Neither is inherited:
+# every idea must declare its own target directory ([dir=...]) and a one-line
+# goal ([goal=...]); the run's cwd is pinned to that directory and the permission
+# mode is written into the command line explicitly. An idea that declares no
+# directory is refused rather than run somewhere arbitrary.
+#
+# What an unattended run may touch: its declared target directory (the process
+# cwd) under UNATTENDED_PERMISSION_MODE, plus the run directory under runs/ that
+# holds the transcript. It may not run in this repo, in $HOME, or at the
+# filesystem root; resolve_target_dir refuses those.
+REQUIRE_IDEA_TARGET = os.getenv("REQUIRE_IDEA_TARGET", "1").strip().lower() not in ("0", "", "false", "no")
+UNATTENDED_PERMISSION_MODE = os.getenv("UNATTENDED_PERMISSION_MODE", "acceptEdits").strip() or "acceptEdits"
+AUTO_PARK_AFTER = int(os.getenv("AUTO_PARK_AFTER", "3"))  # consecutive failures before an idea is parked
+# Copilot (--allow-all-tools) and generic fallback CLIs have no permission mode
+# this tool can pin, so their runs are not sandboxed. They stay off unless this
+# is set explicitly; a closed "sandbox" gate is shown in status/plan otherwise.
+ALLOW_UNSANDBOXED_PROVIDERS = os.getenv("ALLOW_UNSANDBOXED_PROVIDERS", "0").strip().lower() not in ("0", "", "false", "no")
 
 # ---------- run-completion notifier (optional webhook / Slack) ----------
 # When WEBHOOK_URL is set, every finished run POSTs a small JSON payload
@@ -372,6 +411,22 @@ what remains.
 """
 
 
+IDEA_PROMPT_TARGETED = """\
+You are doing opportunistic work on a queued idea while spare Claude Code
+quota is available. Nobody is watching this run.
+
+Goal: {goal}
+Idea: {idea}
+
+Work only inside {dir} — it is your working directory. Do not create, modify,
+or delete anything outside it, and do not touch the tool that launched you.
+Build a working first implementation, keep it self-contained, and finish with a
+SUMMARY.md in that directory describing what you did and how to run it. If the
+idea is too large to finish, deliver the most useful runnable slice and note in
+SUMMARY.md what remains.
+"""
+
+
 def log(msg: str) -> None:
     print(f"[{dt.datetime.now():%H:%M:%S}] {msg}", flush=True)
 
@@ -434,6 +489,102 @@ def find_tool(name: str) -> str:
     raise RuntimeError(f"'{name}' not found on PATH or in ~/.nvm/versions/node/*/bin")
 
 
+_USAGE_FAULT: "str | None" = None      # why the last ccusage read was unusable
+_LAST_BASIS: "dict | None" = None      # what the last percentage estimate was anchored to
+
+
+def _set_usage_fault(reason: "str | None") -> None:
+    """Record (in memory and on disk) why the usage state is unknown.
+
+    `status` reads this back so an operator can tell a genuinely idle window
+    from a broken ccusage — the two look identical otherwise, and only one of
+    them is safe to keep polling silently.
+    """
+    global _USAGE_FAULT
+    _USAGE_FAULT = reason
+    try:
+        if reason is None:
+            USAGE_STATE_FILE.unlink(missing_ok=True)
+        else:
+            USAGE_STATE_FILE.write_text(json.dumps({
+                "fault": reason,
+                "at": dt.datetime.now(dt.timezone.utc).isoformat(),
+            }))
+    except OSError:
+        pass
+
+
+def usage_fault() -> dict:
+    """The last recorded ccusage fault as {fault, at}, or {} when healthy."""
+    if _USAGE_FAULT is not None:
+        return {"fault": _USAGE_FAULT}
+    try:
+        data = json.loads(USAGE_STATE_FILE.read_text())
+        return data if isinstance(data, dict) else {}
+    except (ValueError, OSError):
+        return {}
+
+
+def _completed_token_totals(blocks: list) -> list:
+    """totalTokens of every completed, non-gap block with a usable number."""
+    return [float(b["totalTokens"]) for b in blocks
+            if isinstance(b, dict) and not b.get("isActive") and not b.get("isGap")
+            and isinstance(b.get("totalTokens"), (int, float))
+            and not isinstance(b.get("totalTokens"), bool)]
+
+
+def estimate_basis(blocks: list) -> dict:
+    """Describe what the usage percentage is estimated against.
+
+    The plan's true token limit is not published, so the denominator is the
+    largest completed block ever observed. That is a floor, not the limit: if
+    the real allotment is bigger, the percentage over-reads and the tool looks
+    more used-up than it is; if history is thin or wildly uneven, the anchor is
+    close to meaningless. Both facts belong in `status`, so they are returned
+    here rather than hidden inside get_window.
+    """
+    basis = {"anchor_tokens": None, "anchor_date": None, "history": 0,
+             "min_tokens": None, "max_tokens": None, "spread": None,
+             "confidence": "none"}
+    anchor = None
+    for b in blocks:
+        if not isinstance(b, dict) or b.get("isActive") or b.get("isGap"):
+            continue
+        tokens = b.get("totalTokens")
+        if not isinstance(tokens, (int, float)) or isinstance(tokens, bool):
+            continue
+        if anchor is None or tokens > anchor[0]:
+            anchor = (float(tokens), b.get("startTime") or b.get("endTime"))
+    totals = _completed_token_totals(blocks)
+    basis["history"] = len(totals)
+    if not totals or anchor is None:
+        return basis
+    basis["anchor_tokens"] = anchor[0]
+    basis["anchor_date"] = anchor[1]
+    basis["min_tokens"] = min(totals)
+    basis["max_tokens"] = max(totals)
+    # Spread: how far the smallest completed block sits below the anchor. A wide
+    # spread means blocks are not comparable and the anchor is a weak proxy.
+    basis["spread"] = (1 - (min(totals) / max(totals))) if max(totals) else None
+    if len(totals) < 3:
+        basis["confidence"] = "low (too little history)"
+    elif basis["spread"] is not None and basis["spread"] > 0.5:
+        basis["confidence"] = "low (blocks vary widely)"
+    elif len(totals) < 10:
+        basis["confidence"] = "medium"
+    else:
+        basis["confidence"] = "high"
+    return basis
+
+
+def last_estimate_basis() -> dict:
+    """The basis computed by the most recent get_window call (or a cached one)."""
+    if _LAST_BASIS is not None:
+        return _LAST_BASIS
+    cache = get_token_cache()
+    return cache.get("basis", {}) if isinstance(cache.get("basis"), dict) else {}
+
+
 def _fetch_blocks() -> "list | None":
     """Run `ccusage blocks --json` and return its blocks list.
 
@@ -446,6 +597,7 @@ def _fetch_blocks() -> "list | None":
         npx = find_tool("npx")
     except RuntimeError as e:
         log(f"ccusage unavailable: {e}")
+        _set_usage_fault(f"ccusage unavailable: {e}")
         return None
     try:
         out = subprocess.run(
@@ -454,23 +606,35 @@ def _fetch_blocks() -> "list | None":
         )
     except (subprocess.SubprocessError, OSError) as e:
         log(f"ccusage call failed: {e}")
+        _set_usage_fault(f"ccusage call failed: {e}")
         return None
     if out.returncode != 0:
         log(f"ccusage exited {out.returncode}: {out.stderr.strip()[:200]}")
+        _set_usage_fault(f"ccusage exited {out.returncode}")
         return None
     if not (out.stdout or "").strip():
         log("ccusage produced no output; treating as no active window.")
+        _set_usage_fault("ccusage produced no output")
         return None
     try:
         data = json.loads(out.stdout)
     except ValueError:
         log("ccusage output was not valid JSON; treating as no active window.")
+        _set_usage_fault("ccusage output was not valid JSON")
         return None
     if not isinstance(data, dict):
+        _set_usage_fault("ccusage payload was not an object")
         return None
-    blocks = data.get("blocks", [])
+    if "blocks" not in data:
+        # A payload without the key is a schema we do not understand, not an
+        # idle account ({"blocks": []} is what an idle account looks like).
+        _set_usage_fault("ccusage payload has no 'blocks' key")
+        return None
+    blocks = data["blocks"]
     if not isinstance(blocks, list):
+        _set_usage_fault("ccusage payload has no usable 'blocks' list")
         return None
+    _set_usage_fault(None)
     return blocks
 
 
@@ -515,6 +679,9 @@ def get_window():
     if blocks is None:
         return None, None, None
 
+    global _LAST_BASIS
+    _LAST_BASIS = estimate_basis(blocks)
+
     active = next((b for b in blocks
                    if isinstance(b, dict) and b.get("isActive")), None)
     if active is None:
@@ -524,12 +691,14 @@ def get_window():
         end = dt.datetime.fromisoformat(str(active["endTime"]).replace("Z", "+00:00"))
     except (KeyError, TypeError, ValueError):
         log("Active block has no usable endTime; treating as no active window.")
+        _set_usage_fault("active block has no usable endTime")
         return None, None, None
     minutes_left = (end - dt.datetime.now(dt.timezone.utc)).total_seconds() / 60
 
     active_tokens = active.get("totalTokens")
     if not isinstance(active_tokens, (int, float)) or isinstance(active_tokens, bool):
         log("Active block has no usable totalTokens; treating as no active window.")
+        _set_usage_fault("active block has no usable totalTokens")
         return None, None, None
 
     if TOKEN_LIMIT != "auto":
@@ -559,6 +728,7 @@ def get_window():
                 "percent": percent,
                 "cached_at": dt.datetime.now(dt.timezone.utc).isoformat(),
                 "end_time": active.get("endTime"),
+                "basis": _LAST_BASIS,
             }))
         except OSError:
             pass
@@ -862,6 +1032,124 @@ def clear_backoff(path: "Path | None" = None) -> None:
     (path or BACKOFF_FILE).unlink(missing_ok=True)
 
 
+# ---------- per-block launch budget ----------
+
+def _block_key(active: "dict | None") -> str:
+    """A stable identity for the active 5h block (its id, else its end time)."""
+    if not isinstance(active, dict):
+        return ""
+    for key in ("id", "startTime", "endTime"):
+        value = active.get(key)
+        if isinstance(value, str) and value:
+            return value
+    return ""
+
+
+def block_launch_count(active: "dict | None") -> int:
+    """How many ideas have already been launched inside this block."""
+    key = _block_key(active)
+    if not key:
+        return 0
+    try:
+        data = json.loads(BLOCK_LAUNCHES_FILE.read_text())
+    except (ValueError, OSError):
+        return 0
+    if not isinstance(data, dict) or data.get("block") != key:
+        return 0  # a new block resets the count
+    count = data.get("count")
+    return count if isinstance(count, int) and not isinstance(count, bool) else 0
+
+
+def note_block_launch(active: "dict | None") -> int:
+    """Record one launch against this block; returns the new count."""
+    key = _block_key(active)
+    if not key:
+        return 0
+    count = block_launch_count(active) + 1
+    with _FILE_LOCK:
+        try:
+            BLOCK_LAUNCHES_FILE.write_text(json.dumps({"block": key, "count": count}))
+        except OSError:
+            pass
+    return count
+
+
+# ---------- the launch gate ----------
+
+def launch_decision(provider: "Provider", minutes_left, percent, active) -> dict:
+    """The one place that decides whether an idea may be launched right now.
+
+    Returns {"allow", "reason", "gates"} where `gates` lists every check with
+    its outcome, so `status` and `plan` can explain a decision rather than just
+    state it. Gates are evaluated in order and the first failure is the reason.
+
+    Every gate is closed on uncertainty: no window, an unsized allotment, a
+    window too short to finish a run, and an exhausted per-block budget all mean
+    "do not run". Only ALLOW_UNKNOWN_USAGE=1 opens the usage gate on an unknown
+    estimate, and it is off by default.
+    """
+    gates = []
+
+    def gate(name, ok, detail):
+        gates.append({"name": name, "ok": bool(ok), "detail": detail})
+        return bool(ok)
+
+    if not gate("sandbox", provider.name == "claude" or ALLOW_UNSANDBOXED_PROVIDERS,
+                (f"--permission-mode {UNATTENDED_PERMISSION_MODE}, cwd pinned per idea"
+                 if provider.name == "claude" else
+                 "unsandboxed provider allowed by ALLOW_UNSANDBOXED_PROVIDERS=1"
+                 if ALLOW_UNSANDBOXED_PROVIDERS else
+                 "no pinnable permission mode (set ALLOW_UNSANDBOXED_PROVIDERS=1)")):
+        return {"allow": False, "gates": gates,
+                "reason": f"{provider.name} runs cannot be sandboxed; refusing "
+                          f"(set ALLOW_UNSANDBOXED_PROVIDERS=1 to override)"}
+
+    # The ccusage fault belongs to the Claude window; other providers read their
+    # own usage source and report a missing window without it.
+    fault = usage_fault().get("fault") if provider.name == "claude" else None
+    if not gate("usage-source", active is not None,
+                fault or ("active block readable" if active is not None
+                          else "no active usage window")):
+        return {"allow": False, "gates": gates,
+                "reason": (f"usage state unknown ({fault}); failing closed"
+                           if fault else "no active usage window")}
+
+    if not gate("usage-known", percent is not None or ALLOW_UNKNOWN_USAGE,
+                ("allotment unsizable (no completed block to anchor the estimate)"
+                 if percent is None else f"{percent:.1f}% of the estimated allotment")):
+        return {"allow": False, "gates": gates,
+                "reason": "usage estimate unavailable; failing closed "
+                          "(set ALLOW_UNKNOWN_USAGE=1 to override)"}
+
+    if not gate("hard-floor", minutes_left >= MIN_MINUTES_LEFT,
+                f"{minutes_left:.1f} min left (floor {MIN_MINUTES_LEFT:g} min)"):
+        return {"allow": False, "gates": gates,
+                "reason": f"only {minutes_left:.1f} min left, below the "
+                          f"{MIN_MINUTES_LEFT:g} min hard floor"}
+
+    if not gate("trigger", minutes_left <= provider.threshold_minutes,
+                f"{minutes_left:.1f} min left (trigger <= {provider.threshold_minutes:g} min)"):
+        return {"allow": False, "gates": gates,
+                "reason": f"window not near reset: {minutes_left:.0f} min left "
+                          f"> {provider.threshold_minutes:g} min trigger"}
+
+    if not gate("usage-cap",
+                percent is None or percent < provider.max_usage_percent,
+                ("usage unknown (override in effect)" if percent is None
+                 else f"{percent:.1f}% vs {provider.max_usage_percent:g}% cap")):
+        return {"allow": False, "gates": gates,
+                "reason": f"usage {percent:.1f}% >= {provider.max_usage_percent:g}% cap"}
+
+    launched = block_launch_count(active)
+    if not gate("block-budget", launched < MAX_IDEAS_PER_BLOCK,
+                f"{launched}/{MAX_IDEAS_PER_BLOCK} ideas launched in this block"):
+        return {"allow": False, "gates": gates,
+                "reason": f"per-block launch budget spent "
+                          f"({launched}/{MAX_IDEAS_PER_BLOCK} ideas this block)"}
+
+    return {"allow": True, "gates": gates, "reason": "all launch gates pass"}
+
+
 # ---------- idea queue ----------
 
 # Serializes mutations of the shared state files (queue, retry counts, done log)
@@ -1075,6 +1363,66 @@ def pop_ready_idea(now: "dt.datetime | None" = None) -> "str | None":
         return None
 
 
+# ---------- declared target directory and goal ----------
+
+# An unattended run must not choose its own workspace. Each idea declares one
+# with a trailing [dir=PATH] annotation (aliases: cwd=, target=) and a one-line
+# purpose with [goal=TEXT]; the ideas/ store carries the same two fields as
+# frontmatter. Like [timeout=...] these are metadata: stripped from the text
+# handed to the provider, kept on the raw queue line so a requeue preserves them.
+_IDEA_TARGET_RE = re.compile(r"\[\s*(?:dir|cwd|target)\s*=\s*([^\]]+?)\s*\]", re.IGNORECASE)
+_IDEA_GOAL_RE = re.compile(r"\[\s*goal\s*=\s*([^\]]+?)\s*\]", re.IGNORECASE)
+
+
+def parse_idea_target(idea: str) -> "tuple[str, str | None, str | None]":
+    """Split an idea line into (clean_text, raw_dir, goal). Missing parts are None."""
+    raw_dir = goal = None
+    m = _IDEA_TARGET_RE.search(idea)
+    if m:
+        raw_dir = m.group(1).strip()
+    g = _IDEA_GOAL_RE.search(idea)
+    if g:
+        goal = g.group(1).strip()
+    clean = _IDEA_GOAL_RE.sub("", _IDEA_TARGET_RE.sub("", idea))
+    return re.sub(r"\s{2,}", " ", clean).strip(), raw_dir, goal
+
+
+def resolve_target_dir(raw: "str | None") -> "tuple[Path | None, str | None]":
+    """Resolve a declared directory to a safe, existing absolute path.
+
+    Returns (path, None) when the directory may host an unattended run, or
+    (None, reason) when it may not. Refused: nothing declared, a path that does
+    not exist or is not a directory, the filesystem root, the home directory
+    itself, and anywhere inside this tool's own repo — an unattended agent must
+    never be pointed at the thing that launches it.
+    """
+    if not raw:
+        return None, "no target directory declared"
+    try:
+        path = Path(os.path.expanduser(raw)).resolve()
+    except (OSError, RuntimeError, ValueError) as e:
+        return None, f"unusable target directory {raw!r}: {e}"
+    if not path.is_dir():
+        return None, f"target directory does not exist: {path}"
+    if path == Path(path.anchor):
+        return None, "target directory may not be the filesystem root"
+    if path == Path.home().resolve():
+        return None, "target directory may not be the home directory itself"
+    if path == BASE_DIR or BASE_DIR in path.parents:
+        return None, f"target directory may not be inside this tool's repo: {path}"
+    return path, None
+
+
+def idea_target(idea: str) -> dict:
+    """The full launch context for one idea line: text, directory, goal, error."""
+    clean, raw_dir, goal = parse_idea_target(idea)
+    path, error = resolve_target_dir(raw_dir)
+    if path is not None and not goal:
+        error = "no goal declared (add [goal=...])"
+    return {"idea": clean, "raw_dir": raw_dir, "dir": path, "goal": goal,
+            "error": error, "permission_mode": UNATTENDED_PERMISSION_MODE}
+
+
 # ---------- input validation framework ----------
 # A small, extensible set of pre-flight checks run against an idea string before
 # it is executed. Each validator is a pure function taking the idea text and
@@ -1088,6 +1436,7 @@ def pop_ready_idea(now: "dt.datetime | None" = None) -> "str | None":
 # The done-log / notifier only ever read run_dir.name, so a sentinel path keeps
 # those code paths unchanged.
 _VALIDATION_RUNDIR = BASE_DIR / "(rejected)"
+_NO_TARGET_RUNDIR = BASE_DIR / "(refused)"  # placeholder run dir for a refused idea
 
 
 @dataclass
@@ -1808,8 +2157,50 @@ class Provider:
     max_usage_percent: float                        # skip if usage already >= this
     backoff_file: Path                              # per-provider limit backoff
     get_window: Callable[[], tuple]                 # () -> (minutes_left, percent, meta)
-    build_cmd: Callable[[str], list]                # (idea) -> argv for the run
+    build_cmd: Callable[..., list]                  # (idea, target) -> argv for the run
     reset_of: Callable[[dict], "dt.datetime | None"]  # (meta) -> window reset time
+
+
+# Flags that would widen an unattended run past its pinned directory and mode.
+_UNSANDBOXING_FLAGS = ("--dangerously-skip-permissions", "--allow-dangerously-skip-permissions")
+
+
+def pinned_claude_flags(flags: "list | None" = None) -> list:
+    """CLAUDE_FLAGS with the permission mode pinned explicitly, exactly once.
+
+    An unattended run must never inherit whatever permission mode happens to be
+    configured elsewhere, so any --permission-mode in CLAUDE_FLAGS is dropped and
+    UNATTENDED_PERMISSION_MODE is written into the command line here. Flags
+    that would widen the run past its declared directory (--add-dir,
+    --dangerously-skip-permissions) are dropped for the same reason.
+    """
+    out, skip, skip_many = [], False, False
+    for flag in (CLAUDE_FLAGS if flags is None else flags):
+        if skip:
+            skip = False
+            continue
+        if skip_many and not flag.startswith("-"):
+            continue  # a directory argument of a dropped --add-dir
+        skip_many = False
+        if flag in ("--permission-mode",):
+            skip = True
+            continue
+        if flag in ("--add-dir",):
+            skip_many = True  # --add-dir takes one or more directories
+            continue
+        if flag.startswith(("--permission-mode=", "--add-dir=")) or flag in _UNSANDBOXING_FLAGS:
+            continue
+        out.append(flag)
+    return ["--permission-mode", UNATTENDED_PERMISSION_MODE, *out]
+
+
+def build_idea_prompt(idea: str, target: "dict | None" = None) -> str:
+    """The prompt text for one run: the plain prompt, or the sandboxed variant
+    naming the declared directory and goal when the idea carries them."""
+    if not target or not target.get("dir"):
+        return IDEA_PROMPT.format(idea=idea)
+    return IDEA_PROMPT_TARGETED.format(
+        idea=idea, goal=target.get("goal") or idea, dir=target["dir"])
 
 
 def _model_args(model: str) -> list:
@@ -1824,8 +2215,9 @@ CLAUDE_PROVIDER = Provider(
     threshold_minutes=THRESHOLD_MINUTES, max_usage_percent=MAX_USAGE_PERCENT,
     backoff_file=BACKOFF_FILE,
     get_window=lambda: get_window(),
-    build_cmd=lambda idea: [find_tool("claude"), "-p", IDEA_PROMPT.format(idea=idea),
-                            *_model_args(CLAUDE_MODEL), *CLAUDE_FLAGS],
+    build_cmd=lambda idea, target=None: [
+        find_tool("claude"), "-p", build_idea_prompt(idea, target),
+        *_model_args(CLAUDE_MODEL), *pinned_claude_flags()],
     reset_of=lambda meta: _parse_iso(meta.get("endTime")),
 )
 
@@ -1836,8 +2228,9 @@ COPILOT_PROVIDER = Provider(
     threshold_minutes=COPILOT_THRESHOLD_MINUTES, max_usage_percent=COPILOT_MAX_USAGE_PERCENT,
     backoff_file=COPILOT_BACKOFF_FILE,
     get_window=lambda: get_copilot_window(),
-    build_cmd=lambda idea: [find_tool(COPILOT_BIN), "-p", IDEA_PROMPT.format(idea=idea),
-                            *_model_args(COPILOT_MODEL), *COPILOT_FLAGS],
+    build_cmd=lambda idea, target=None: [
+        find_tool(COPILOT_BIN), "-p", build_idea_prompt(idea, target),
+        *_model_args(COPILOT_MODEL), *COPILOT_FLAGS],
     reset_of=lambda meta: _parse_iso(meta.get("reset_at")),
 )
 
@@ -1881,8 +2274,9 @@ def fallback_provider(primary: "Provider") -> "Provider | None":
             threshold_minutes=THRESHOLD_MINUTES, max_usage_percent=MAX_USAGE_PERCENT,
             backoff_file=BASE_DIR / f".limit_backoff_{slugify(name)}",
             get_window=lambda: (None, None, None),
-            build_cmd=lambda idea: [find_tool(FALLBACK_BIN), "-p",
-                                    IDEA_PROMPT.format(idea=idea), *FALLBACK_FLAGS],
+            build_cmd=lambda idea, target=None: [
+                find_tool(FALLBACK_BIN), "-p", build_idea_prompt(idea, target),
+                *FALLBACK_FLAGS],
             reset_of=lambda meta: None,
         )
     else:
@@ -1927,13 +2321,19 @@ def _write_cast_file(path: Path, idea: str, start_wall: float,
 
 
 def _execute_run_standard(provider: Provider, idea: str, run_dir: Path,
-                           time_budget_s: int) -> "tuple[str, str]":
+                           time_budget_s: int, target: "dict | None" = None) -> "tuple[str, str]":
     """Core subprocess.run-based runner. No recording — used directly when
-    RECORD_REPLAY is off and as the fallback inside _execute_run_recorded."""
-    cmd = provider.build_cmd(idea)
+    RECORD_REPLAY is off and as the fallback inside _execute_run_recorded.
+
+    The process cwd is the idea's declared target directory when it has one, so
+    an unattended run works where the idea said it should; the transcript is
+    still written into run_dir. Without a declared directory the cwd falls back
+    to the (empty) run dir — run_idea normally refuses such an idea first."""
+    cmd = provider.build_cmd(idea, target)
+    cwd = (target or {}).get("dir") or run_dir
     try:
         result = subprocess.run(
-            cmd, cwd=run_dir, capture_output=True, text=True,
+            cmd, cwd=cwd, capture_output=True, text=True,
             timeout=time_budget_s,
         )
         (run_dir / provider.output_name).write_text(result.stdout)
@@ -1950,7 +2350,7 @@ def _execute_run_standard(provider: Provider, idea: str, run_dir: Path,
 
 
 def _execute_run_recorded(provider: Provider, idea: str, run_dir: Path,
-                           time_budget_s: int) -> "tuple[str, str]":
+                           time_budget_s: int, target: "dict | None" = None) -> "tuple[str, str]":
     """Like _execute_run_standard but streams subprocess output to a replay.cast file.
 
     Uses two reader threads (one per stream) so stdout and stderr are drained
@@ -1958,7 +2358,8 @@ def _execute_run_recorded(provider: Provider, idea: str, run_dir: Path,
     _execute_run_standard on any unexpected error so a recording failure never
     kills a run and never recurses back into itself.
     """
-    cmd = provider.build_cmd(idea)
+    cmd = provider.build_cmd(idea, target)
+    cwd = (target or {}).get("dir") or run_dir
     start_wall = time.time()
     start_mono = time.monotonic()
     stdout_chunks: list[str] = []
@@ -1975,7 +2376,7 @@ def _execute_run_recorded(provider: Provider, idea: str, run_dir: Path,
 
     try:
         proc = subprocess.Popen(
-            cmd, cwd=run_dir,
+            cmd, cwd=cwd,
             stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             text=True,
         )
@@ -2012,10 +2413,11 @@ def _execute_run_recorded(provider: Provider, idea: str, run_dir: Path,
     except Exception as e:
         log(f"[{provider.name}] Replay recording error ({e}); falling back to standard run.")
         # Call _execute_run_standard directly to avoid re-entering this function.
-        return _execute_run_standard(provider, idea, run_dir, time_budget_s)
+        return _execute_run_standard(provider, idea, run_dir, time_budget_s, target)
 
 
-def _execute_run(provider: Provider, idea: str, run_dir: Path, time_budget_s: int) -> "tuple[str, str]":
+def _execute_run(provider: Provider, idea: str, run_dir: Path, time_budget_s: int,
+                 target: "dict | None" = None) -> "tuple[str, str]":
     """Run one idea on one provider in run_dir; write its transcript (and stderr on
     failure). Returns (raw_status, combined_output) where raw_status is one of
     'ok', 'limit-requeued', 'timeout', or 'exit-N' — requeue/retry/fallback
@@ -2025,8 +2427,8 @@ def _execute_run(provider: Provider, idea: str, run_dir: Path, time_budget_s: in
     output and saves a replay.cast (asciinema v2) alongside the transcript.
     """
     if RECORD_REPLAY:
-        return _execute_run_recorded(provider, idea, run_dir, time_budget_s)
-    return _execute_run_standard(provider, idea, run_dir, time_budget_s)
+        return _execute_run_recorded(provider, idea, run_dir, time_budget_s, target)
+    return _execute_run_standard(provider, idea, run_dir, time_budget_s, target)
 
 
 def bundle_run_artifacts(run_dir: Path, idea: str, provider: "Provider | None",
@@ -2114,13 +2516,32 @@ def run_idea(provider: Provider, idea: str, time_budget_s: int, _is_fallback: bo
     clean_idea, idea_cap = parse_idea_runtime(idea)
     effective_budget = min(time_budget_s, idea_cap) if idea_cap else time_budget_s
 
+    # Sandbox declaration. An unattended run is pinned to the directory the idea
+    # declares and to an explicit permission mode; an idea that declares neither
+    # is refused outright rather than run in whatever directory is handy.
+    target = idea_target(clean_idea)
+    clean_idea = target["idea"]
+    if REQUIRE_IDEA_TARGET and target["error"]:
+        log(f"[{provider.name}] Idea refused — {target['error']}. "
+            f"Declare one with [dir=/path/to/project] [goal=...] "
+            f"or add it to {IDEAS_DIR.name}/ with dir/goal frontmatter.")
+        clear_retry(idea)  # a missing declaration is not a transient failure
+        mark_done(clean_idea, "no-target", _NO_TARGET_RUNDIR)
+        notify_run_complete(provider.name, clean_idea, "no-target", _NO_TARGET_RUNDIR)
+        dd_emit_run(provider.name, "no-target")
+        notify_desktop("last_second_usage: idea refused (no target dir)", clean_idea[:120])
+        return "no-target"
+
     run_dir = _make_run_dir(clean_idea)
     cap_note = (f", capped at {idea_cap}s by idea"
                 if idea_cap is not None and idea_cap < time_budget_s else "")
+    where = target["dir"] or run_dir
     log(f"[{provider.name}] Running idea in {run_dir.name} "
-        f"(budget {effective_budget}s{cap_note}): {clean_idea}")
+        f"(budget {effective_budget}s{cap_note}, cwd {where}, "
+        f"permission-mode {target['permission_mode']}): {clean_idea}")
     notify_desktop("last_second_usage: running idea", clean_idea[:120])
-    status, combined = _execute_run(provider, clean_idea, run_dir, effective_budget)
+    started = time.monotonic()
+    status, combined = _execute_run(provider, clean_idea, run_dir, effective_budget, target)
 
     # Multi-provider fallback: a rate-limit or server (5xx) failure on the primary
     # is transient and not the idea's fault. Retry once on the configured fallback
@@ -2128,10 +2549,15 @@ def run_idea(provider: Provider, idea: str, time_budget_s: int, _is_fallback: bo
     # ultimately completes it. _is_fallback guards against infinite recursion.
     if not _is_fallback and _is_fallback_failure(status, combined):
         fb = fallback_provider(provider)
+        if fb is not None and not ALLOW_UNSANDBOXED_PROVIDERS:
+            log(f"[{provider.name}] Not retrying on fallback '{fb.name}': it cannot be "
+                f"sandboxed (set ALLOW_UNSANDBOXED_PROVIDERS=1 to allow).")
+            fb = None
         if fb is not None:
             log(f"[{provider.name}] Run failed ({status}); retrying idea on fallback '{fb.name}'.")
             fb_dir = _make_run_dir(clean_idea)
-            fb_status, _ = _execute_run(fb, clean_idea, fb_dir, effective_budget)
+            fb_status, fb_combined = _execute_run(fb, clean_idea, fb_dir,
+                                                  effective_budget, target)
             if fb_status == "ok":
                 clear_retry(idea)
                 mark_done(clean_idea, "ok", fb_dir)
@@ -2178,7 +2604,14 @@ def _status_for(provider: Provider) -> None:
     minutes_left, percent, active = provider.get_window()
     print(_c(f"  {provider.label} ({provider.name})", "1", "4"))
     if active is None:
-        print("    " + _c("No active usage window.", "2"))
+        fault = usage_fault().get("fault")
+        if fault:
+            # A broken usage source and a genuinely idle window look identical
+            # from here, and only one of them is safe. Say which this is.
+            print("    " + _c(f"Usage state UNKNOWN: {fault}", "31", "1"))
+            print("    " + _c("Failing closed — nothing will launch until this reads cleanly.", "31"))
+        else:
+            print("    " + _c("No active usage window.", "2"))
         return
 
     thr = provider.threshold_minutes
@@ -2201,25 +2634,41 @@ def _status_for(provider: Provider) -> None:
             print(f"    Requests used : {_c(f'{int(used):,}', '1')} / {int(quota_limit):,}  {req_bar}")
 
     if percent is None:
-        print(f"    Usage         : {_c('unknown', '2')} (allotment not sized; cap disabled)")
-        triggered = minutes_left <= thr
+        print(f"    Usage         : {_c('unknown', '31', '1')} (allotment not sized)")
     else:
         usage_bar = _bar(percent, 100, fill_code=("31" if percent >= 85 else ("33" if percent >= 60 else "32")))
         print(f"    Usage         : {_pct_color(percent)} of allotment  {usage_bar}"
               f"  (cap < {_c(f'{provider.max_usage_percent:g}%', '33')})")
-        triggered = minutes_left <= thr and percent < provider.max_usage_percent
 
-    if triggered:
-        state = _c("● ACTIVE", "32", "1")
-        state_note = _c("firing now", "32")
-    else:
-        state = _c("○ idle", "2")
-        if minutes_left > thr:
-            eta_min = minutes_left - thr
-            state_note = _c(f"fires in ~{eta_min:.0f} min", "2")
+    if provider.name == "claude":
+        basis = last_estimate_basis()
+        if basis.get("anchor_tokens"):
+            when = str(basis.get("anchor_date") or "")[:10] or "unknown date"
+            print(f"    Estimated vs  : largest completed block "
+                  f"{_c(f'{int(basis['anchor_tokens']):,}', '1')} tokens ({when})")
+            spread = basis.get("spread")
+            spread_note = f", spread {spread * 100:.0f}%" if spread is not None else ""
+            print(f"    Estimate basis: {basis['history']} completed block(s){spread_note}"
+                  f" — confidence {_c(basis.get('confidence', 'unknown'), '2')}")
         else:
-            state_note = _c("usage cap reached", "33")
+            print("    Estimate basis: " + _c("no completed block to anchor an estimate", "31"))
+        launched = block_launch_count(active)
+        print(f"    Launched      : {launched}/{MAX_IDEAS_PER_BLOCK} idea(s) this block "
+              f"(hard floor {MIN_MINUTES_LEFT:g} min left)")
+
+    decision = launch_decision(provider, minutes_left, percent, active)
+    if decision["allow"]:
+        state, state_note = _c("● ACTIVE", "32", "1"), _c("firing now", "32")
+    else:
+        state, state_note = _c("○ idle", "2"), _c(decision["reason"], "2")
     print(f"    Trigger       : {state}  {state_note}")
+    # Every gate, so a decision is explainable without reading the source.
+    for g in decision["gates"]:
+        mark = _c("pass", "32") if g["ok"] else _c("STOP", "31", "1")
+        print(f"      {g['name']:<13} {mark}  {_c(g['detail'], '2')}")
+    print(f"    Sandbox       : cwd pinned per idea, --permission-mode "
+          f"{_c(UNATTENDED_PERMISSION_MODE, '1')}"
+          + ("" if REQUIRE_IDEA_TARGET else _c("  (declaration NOT required!)", "31")))
 
 
 def cmd_status() -> None:
@@ -2313,6 +2762,11 @@ def process_provider(provider: Provider) -> bool:
 
     minutes_left, percent, active = provider.get_window()
     if active is None:
+        fault = usage_fault().get("fault")
+        if fault:
+            log(f"[{provider.name}] Usage state unknown ({fault}); failing closed — "
+                f"nothing will run until ccusage is readable again.")
+            return False
         log(f"[{provider.name}] No active window; nothing to do.")
         clear_backoff(provider.backoff_file)  # old window ended; any prior limit no longer applies
         return False
@@ -2322,8 +2776,6 @@ def process_provider(provider: Provider) -> bool:
         f"{pending_count} idea(s) pending")
     dd_emit_window(provider.name, minutes_left, percent,
                    active.get("totalTokens"), pending_count)
-    if percent is None:
-        log(f"[{provider.name}] Cannot size the allotment; usage cap disabled.")
 
     backoff = get_backoff(provider.backoff_file)
     now = dt.datetime.now(dt.timezone.utc)
@@ -2353,17 +2805,20 @@ def process_provider(provider: Provider) -> bool:
 
     did_work = False
     while True:
-        if minutes_left > provider.threshold_minutes:
-            break
-        if percent is not None and percent >= provider.max_usage_percent:
-            log(f"[{provider.name}] Usage {percent:.1f}% >= {provider.max_usage_percent:g}% "
-                f"- not spending more.")
+        decision = launch_decision(provider, minutes_left, percent, active)
+        if not decision["allow"]:
+            # Only the "not near reset yet" gate is routine; every other closed
+            # gate is worth a line in the log so a silent no-op is explainable.
+            if decision["gates"][-1]["name"] != "trigger":
+                log(f"[{provider.name}] Not launching: {decision['reason']}")
             break
 
         # Pop a batch of independent ideas to run concurrently. MAX_PARALLEL_IDEAS=1
         # collapses to the original one-at-a-time behavior.
         batch = []
-        for _ in range(MAX_PARALLEL_IDEAS):
+        # Never pop more ideas than the per-block launch budget has left.
+        room = max(1, min(MAX_PARALLEL_IDEAS, MAX_IDEAS_PER_BLOCK - block_launch_count(active)))
+        for _ in range(room):
             idea = pop_ready_idea()
             if idea is None:
                 break
@@ -2389,6 +2844,9 @@ def process_provider(provider: Provider) -> bool:
                 statuses = list(pool.map(
                     lambda i: run_idea(provider, i, budget), batch))
         did_work = True
+        for st in statuses:
+            if st != "no-target":  # a refused idea never reached the provider
+                note_block_launch(active)
 
         if any(s == "limit-requeued" for s in statuses):
             reset_at = provider.reset_of(active) or now
@@ -2424,9 +2882,14 @@ def plan_provider(provider: Provider) -> dict:
     minutes_left, percent, active = provider.get_window()
     plan["minutes_left"] = minutes_left
     plan["percent"] = percent
+    plan["basis"] = last_estimate_basis()
+    plan["permission_mode"] = UNATTENDED_PERMISSION_MODE
     if active is None:
-        plan["reason"] = "no active usage window"
+        fault = usage_fault().get("fault")
+        plan["reason"] = (f"usage state unknown ({fault}); failing closed"
+                          if fault else "no active usage window")
         plan["blocked"] = True
+        plan["gates"] = launch_decision(provider, minutes_left, percent, active)["gates"]
         return plan
 
     backoff = get_backoff(provider.backoff_file)
@@ -2437,14 +2900,10 @@ def plan_provider(provider: Provider) -> dict:
         plan["blocked"] = True
         return plan
 
-    if minutes_left > provider.threshold_minutes:
-        plan["reason"] = (f"window not near reset: {minutes_left:.0f} min left "
-                          f"> {provider.threshold_minutes:g} min trigger")
-        plan["blocked"] = True
-        return plan
-
-    if percent is not None and percent >= provider.max_usage_percent:
-        plan["reason"] = (f"usage {percent:.1f}% >= {provider.max_usage_percent:g}% cap")
+    decision = launch_decision(provider, minutes_left, percent, active)
+    plan["gates"] = decision["gates"]
+    if not decision["allow"]:
+        plan["reason"] = decision["reason"]
         plan["blocked"] = True
         return plan
 
@@ -2459,6 +2918,13 @@ def plan_provider(provider: Provider) -> dict:
     # the dry-run reflects that rather than promising a run that won't happen.
     ideas = []
     for idea in pending_ideas():
+        target = idea_target(parse_idea_runtime(idea)[0])
+        if REQUIRE_IDEA_TARGET and target["error"]:
+            # Refused before it can run, so the dry run says so rather than
+            # promising a launch that process_provider would reject.
+            plan["skipped"].append({"idea": target["idea"],
+                                    "why": f"refused: {target['error']}"})
+            continue
         if idea_in_backoff(idea, now):
             ready = retry_ready_at(idea)
             plan["skipped"].append({"idea": idea,
@@ -2472,14 +2938,20 @@ def plan_provider(provider: Provider) -> dict:
     for batch in batches:
         if sim_minutes <= 0:
             for idea in batch:
-                plan["skipped"].append({"idea": idea, "why": "window would close first"})
+                plan["skipped"].append({"idea": idea_target(parse_idea_runtime(idea)[0])["idea"],
+                                        "why": "window would close first"})
             continue
         budget_s = min(IDEA_TIMEOUT, max(60, int(sim_minutes * 60)))
         batch_cost = 0
         for idea in batch:
             clean_idea, cap = parse_idea_runtime(idea)
+            target = idea_target(clean_idea)
             eff = min(budget_s, cap) if cap else budget_s
-            plan["would_run"].append({"idea": clean_idea, "budget_s": eff})
+            plan["would_run"].append({
+                "idea": target["idea"], "budget_s": eff,
+                "dir": str(target["dir"]) if target["dir"] else None,
+                "goal": target["goal"],
+                "permission_mode": target["permission_mode"]})
             batch_cost = max(batch_cost, eff)
         # A parallel batch costs one budget of wall-clock — the slowest member.
         sim_minutes -= batch_cost / 60
@@ -2501,15 +2973,23 @@ def cmd_plan() -> None:
             print(f"  Window        : {ml:.1f} min left, {pct_str} used")
         state = _c("BLOCKED", "33") if plan["blocked"] else _c("WOULD FIRE", "32", "1")
         print(f"  Status        : {state} — {plan['reason']}")
+        for g in plan.get("gates", []):
+            mark = _c("pass", "32") if g["ok"] else _c("STOP", "31", "1")
+            print(f"    {g['name']:<13}: {mark}  {_c(g['detail'], '2')}")
         if plan["would_run"]:
             any_would_run = True
+            print(f"  Sandbox       : cwd pinned per idea, "
+                  f"--permission-mode {plan.get('permission_mode')} "
+                  f"(nothing inherited)")
             print(f"  Would run     : {len(plan['would_run'])} idea(s)")
             for i, item in enumerate(plan["would_run"], 1):
                 print(f"    {i}. ({item['budget_s']}s budget) {item['idea']}")
+                print(f"       dir : {item.get('dir') or _c('none declared', '31')}")
+                print(f"       goal: {item.get('goal') or _c('none declared', '31')}")
         if plan["skipped"]:
-            print(f"  Would defer   : {len(plan['skipped'])} idea(s) (window closes first)")
+            print(f"  Would defer   : {len(plan['skipped'])} idea(s)")
             for item in plan["skipped"]:
-                print(f"    - {item['idea']}")
+                print(f"    - {item['idea']} — {_c(item['why'], '2')}")
         print()
     if not any_would_run:
         print("No ideas would run right now.")
