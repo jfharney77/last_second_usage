@@ -19,6 +19,7 @@ ideas/*.md.tmp
 
 # Python
 __pycache__/
+.pytest_cache/
 *.pyc
 .venv/
 

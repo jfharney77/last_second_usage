@@ -24,7 +24,7 @@ from pydantic import BaseModel
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(BASE_DIR))  # so we can reuse last_second's provider logic
-RUNS_DIR = BASE_DIR / "runs"
+RUNS_DIR = Path(os.path.expanduser(os.getenv("RUNS_DIR", str(BASE_DIR / "runs"))))
 DONE_FILE = BASE_DIR / "ideas_done.txt"
 IDEAS_FILE = BASE_DIR / "ideas.txt"
 WATCH_LOG = BASE_DIR / "watch.log"

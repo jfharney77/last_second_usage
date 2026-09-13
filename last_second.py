@@ -220,7 +220,9 @@ from typing import Callable
 BASE_DIR = Path(__file__).resolve().parent
 IDEAS_FILE = BASE_DIR / "ideas.txt"
 DONE_FILE = BASE_DIR / "ideas_done.txt"
-RUNS_DIR = BASE_DIR / "runs"
+# Run transcripts and artifacts. Gitignored; point RUNS_DIR outside the repo to keep
+# the tool from accumulating its own products (see DEFERRED_ACTIONS.md).
+RUNS_DIR = Path(os.path.expanduser(os.getenv("RUNS_DIR", str(BASE_DIR / "runs"))))
 BACKOFF_FILE = BASE_DIR / ".limit_backoff"  # persists "wait until window reset" across checks (Claude)
 COPILOT_BACKOFF_FILE = BASE_DIR / ".limit_backoff_copilot"  # same, for the Copilot provider
 RETRIES_FILE = BASE_DIR / ".idea_retries.json"  # per-idea retry counts (timeout + error)

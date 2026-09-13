@@ -6,7 +6,7 @@ gone. This tool watches the active block and, in the final minutes before the
 reset, feeds queued ideas to headless Claude Code (`claude -p`) — but only if
 you haven't already used most of your allotment.
 
-**Trigger:** `minutes_left <= 10` **and** `usage < 95%` **and** ideas pending.
+**Trigger:** `minutes_left <= 45` (`THRESHOLD_MINUTES`) **and** `usage < 95%` **and** ideas pending, subject to the safety gates below.
 
 ## How it measures usage
 
@@ -459,6 +459,7 @@ Add ideas by appending lines to `ideas.txt` (top idea runs first). Each run:
 | `MIN_MINUTES_LEFT` | `2` | Hard floor: never launch with fewer minutes left |
 | `MAX_IDEAS_PER_BLOCK` | `3` | Never launch more ideas than this per 5-hour block |
 | `AUTO_PARK_AFTER` | `3` | Park an idea after this many consecutive failed attempts (`0` disables) |
+| `RUNS_DIR` | `runs/` | Where run transcripts and artifacts go; set a path outside the repo to keep outputs out of it |
 | `IDEAS_DIR` | `ideas/` | The idea store; when the directory is absent the legacy `ideas.txt` queue is used |
 | `CLAUDE_MODEL` | _(empty)_ | Model for Claude runs (`opus` / `sonnet` / `haiku`, or a full id like `claude-opus-4-8`); empty uses the CLI default. The `--model` flag overrides it |
 | `COPILOT_MODEL` | _(empty)_ | Model for Copilot runs; empty uses the Copilot CLI default |
